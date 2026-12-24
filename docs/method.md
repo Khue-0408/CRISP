@@ -15,10 +15,15 @@ This document maps the CRISP method objects to implementation modules.
 
 ## Training Loss Decomposition
 
-- Task fitting
-- Identity regularization
+- Task fitting (cross-entropy in logit space on `alpha_hat * z`)
+- Identity regularization `mu (1 - w_b) (alpha_hat - 1)^2`
 - Dice regularization
 - Amortization consistency
+
+Gradient routing (`method.projector_grad_source`): `task+amort` is full CRISP
+(E06); `task` is E04 (`beta = 0`); `amort` is E05, where BCE and Dice see a detached
+`alpha_hat`, so the projector learns its data fit from the regression only, while the
+identity term still anchors it where `w_b = 0`.
 
 ## Numerical Invariants
 

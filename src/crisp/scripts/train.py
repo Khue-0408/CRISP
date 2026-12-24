@@ -110,6 +110,91 @@ def _maybe_initialize_student(model: object, cfg: dict) -> None:
     )
 
 
+def _initialize_backbone(model: object, cfg: dict) -> None:
+    """Load ImageNet (or other) weights into one named submodule, strictly.
+
+    Config::
+
+        backbone_init:
+          checkpoint: ${oc.env:CRISP_ASSET_ROOT}/backbones/res2net50_v1b_26w_4s-3cf99910.pth
+          module: model.resnet        # dotted attribute path inside the adapter
+          strict: true
+          required: true              # current protocol: missing file is an error
+
+    The observed SHA-256 is written back into ``cfg['backbone_init']`` so that
+    it lands in resolved_config.yaml and run.provenance.json.
+    """
+    init_cfg = cfg.get("backbone_init") or {}
+    checkpoint = init_cfg.get("checkpoint")
+    if not checkpoint or not str(checkpoint).strip():
+        if init_cfg.get("required", False):
+            raise ValueError("backbone_init.required is true but no checkpoint is configured.")
+        return
+    import torch
+    from crisp.utils.provenance import file_sha256
+
+    path = resolve_path(str(checkpoint))
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Backbone initialization checkpoint not found: {path}. "
+            "Run `python tools/assets/fetch_assets.py --group backbones` first."
+        )
+    target = model
+    for attr in str(init_cfg.get("module", "")).split("."):
+        if attr:
+            target = getattr(target, attr)
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    if isinstance(state, dict) and "state_dict" in state and isinstance(state["state_dict"], dict):
+        state = state["state_dict"]
+    result = target.load_state_dict(state, strict=bool(init_cfg.get("strict", True)))
+    if getattr(result, "missing_keys", None):
+        raise ValueError(f"Backbone checkpoint {path} leaves keys uninitialized: {result.missing_keys[:5]}")
+    observed = file_sha256(path)
+    expected = init_cfg.get("sha256")
+    if expected and str(expected) != observed:
+        raise ValueError(f"Backbone checkpoint digest mismatch for {path}: {observed} != {expected}")
+    cfg["backbone_init"] = {**init_cfg, "sha256_observed": observed,
+                            "missing_keys": list(getattr(result, "missing_keys", []) or []),
+                            "unexpected_keys": list(getattr(result, "unexpected_keys", []) or [])}
+
+
+def _load_resume_state(output_dir, config: dict, fresh_record: dict) -> tuple[dict, dict]:
+    """Return (rolling checkpoint, original run record) of an interrupted run.
+
+    A resumed run must be the same run: identical resolved configuration, code
+    revision, split manifests and teacher bytes. ``CRISP_ALLOW_CODE_CHANGE=1``
+    waives only the code revision (e.g. after fixing a monitoring script); the
+    change is recorded in resume_log.jsonl.
+    """
+    import datetime
+    import json
+    import os
+
+    from crisp.engine.checkpointing import load_checkpoint
+
+    record = json.loads((output_dir / "run.provenance.json").read_text())
+    for key in ("config_sha256", "external_artifact_identity"):
+        if record[key] != fresh_record[key]:
+            raise ValueError(f"Cannot resume {output_dir}: {key} differs from the interrupted run.")
+    old, new = record["git"].get("sha"), fresh_record["git"].get("sha")
+    if old != new and os.environ.get("CRISP_ALLOW_CODE_CHANGE") != "1":
+        raise ValueError(
+            f"Cannot resume {output_dir}: code revision changed ({old} -> {new}). "
+            "Restart the run, or set CRISP_ALLOW_CODE_CHANGE=1 if training code is unaffected."
+        )
+    state = load_checkpoint(output_dir / "last.pt")
+    if state["provenance"]["run_id"] != record["run_id"]:
+        raise ValueError(f"Cannot resume {output_dir}: last.pt belongs to another run.")
+    with open(output_dir / "resume_log.jsonl", "a") as handle:
+        handle.write(json.dumps({
+            "after_epoch": int(state["epoch"]) + 1, "git_sha": new,
+            "slurm_job": os.environ.get("SLURM_JOB_ID"),
+            "device": fresh_record["environment"]["device"],
+            "time": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        }) + "\n")
+    return state, record
+
+
 def _maybe_build_teacher_ensemble(cfg: dict) -> TeacherEnsemble | None:
     """
     Build an optional teacher ensemble from config.
@@ -217,11 +302,19 @@ def main(cfg: DictConfig) -> None:
     # Hydra changes the working directory; always anchor outputs to the original cwd.
     output_dir = ensure_dir(resolve_path(config.get("output_dir", "outputs")))
     setup_logger(output_dir)
+    # Write-once: a finished run is never touched. An interrupted run continues
+    # from its rolling last.pt only when asked to (++resume=auto).
+    resume = str(config.pop("resume", "never")).lower()
+    resuming = False
     if (output_dir / "resolved_config.yaml").exists() or (output_dir / "run.provenance.json").exists():
-        raise FileExistsError(f"Training run artifacts already exist in {output_dir}.")
+        resuming = (resume == "auto" and (output_dir / "last.pt").is_file()
+                    and not (output_dir / "run_complete.json").exists())
+        if not resuming:
+            raise FileExistsError(f"Training run artifacts already exist in {output_dir}.")
 
     # Build model.
     model = build_model(config)
+    _initialize_backbone(model, config)
     _maybe_initialize_student(model, config)
 
     # Build projector (if CRISP).
@@ -232,8 +325,13 @@ def main(cfg: DictConfig) -> None:
         projector = build_projector(config, in_channels=decoder_ch)
 
     # Build teacher ensemble (if CRISP + teachers).
+    # Teacher-free arms (E00-E02, E07, E08, T0x) must neither load nor record
+    # teachers: loading them would make those arms depend on teacher files and
+    # put teacher digests into their provenance.
+    uses_teachers = bool(method_cfg.get("use_teachers", False))
     teacher_ensemble = (
-        None if margin_control is not None else _maybe_build_teacher_ensemble(config)
+        None if (margin_control is not None or not uses_teachers)
+        else _maybe_build_teacher_ensemble(config)
     )
     if bwcr_control is not None:
         teacher_ensemble = None
@@ -289,8 +387,12 @@ def main(cfg: DictConfig) -> None:
 
     # Capture the actual validated split and loaded teacher artifacts before training.
     run_record = run_provenance(config, train_dataset=train_dataset)
-    write_provenance(output_dir / "run.provenance.json", run_record)
-    save_yaml(output_dir / "resolved_config.yaml", config)
+    resume_state = None
+    if resuming:
+        resume_state, run_record = _load_resume_state(output_dir, config, run_record)
+    else:
+        write_provenance(output_dir / "run.provenance.json", run_record)
+        save_yaml(output_dir / "resolved_config.yaml", config)
 
     # Build trainer and run.
     trainer = Trainer(
@@ -300,7 +402,7 @@ def main(cfg: DictConfig) -> None:
         config=config,
         run_record=run_record,
     )
-    trainer.fit(train_loader, val_loader)
+    trainer.fit(train_loader, val_loader, resume_state=resume_state)
 
 
 if __name__ == "__main__":

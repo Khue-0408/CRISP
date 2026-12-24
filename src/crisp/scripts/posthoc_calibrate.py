@@ -15,7 +15,8 @@ Implemented post-hoc baselines
 - global temperature scaling (TS),
 - boundary temperature scaling (bTS) on top-k w_b pixels,
 - selective temperature scaling (STS),
-- histogram binning (BBQ-style lightweight baseline).
+- histogram binning (BBQ-style lightweight baseline),
+- the CRISP projector head trained post hoc on the frozen baseline (C04).
 
 Local Temperature Scaling is protocol-blocked because the retained implementation
 requires target-label-derived boundary weights during application and the current
@@ -36,7 +37,9 @@ from torch.utils.data import DataLoader
 from crisp.engine.checkpointing import load_checkpoint
 from crisp.metrics.calibration import (
     boundary_area_weighted_ece,
+    boundary_brier_score,
     boundary_expected_calibration_error,
+    boundary_negative_log_likelihood,
     brier_score,
     expected_calibration_error,
     negative_log_likelihood,
@@ -52,6 +55,12 @@ from crisp.modules.posthoc import (
     SelectiveTemperatureScaler,
     TemperatureScaler,
 )
+from crisp.modules.posthoc_projector import (
+    PosthocProjectorConfig,
+    apply_posthoc_projector,
+    fit_posthoc_projector,
+)
+from crisp.data.clinicdb_sequences import sequence_group
 from crisp.registry import build_dataset, build_model
 from crisp.utils.logging import setup_logger
 from crisp.utils.seed import seed_everything
@@ -71,9 +80,18 @@ def _collect_val_tensors(
     device: torch.device,
     sigma_b: float,
     boundary_mode: str,
+    features_out: List[torch.Tensor] | None = None,
+    groups_out: List[str] | None = None,
+    head: torch.nn.Module | None = None,
+    head_probs_out: List[torch.Tensor] | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Collect frozen logits, labels, and boundary weights from a source validation loader.
+
+    ``features_out`` / ``groups_out`` additionally collect the tap features and the
+    cross-validation group of every image (source validation, C04 only); with
+    ``head`` the C04 probabilities are computed on the fly into
+    ``head_probs_out`` so that target features never have to be stored.
     """
     model.eval()
     all_logits: List[torch.Tensor] = []
@@ -84,6 +102,13 @@ def _collect_val_tensors(
         y = batch["mask"].to(device)
         out = model(x)
         z = out.logits.detach()
+        if features_out is not None:
+            features_out.append(out.features.detach().float().cpu())
+        if groups_out is not None:
+            meta = batch["meta"]
+            groups_out.extend(sequence_group(d, i) for d, i in zip(meta["dataset_name"], meta["image_id"]))
+        if head is not None:
+            head_probs_out.append(apply_posthoc_projector(head, out.features, z).cpu())
         wb = compute_boundary_weight(y, sigma_b=sigma_b, mode=boundary_mode).detach()
         all_logits.append(z)
         all_labels.append(y.detach())
@@ -125,7 +150,11 @@ def _compute_metrics_from_probs(
     ).item()
     brier = brier_score(probs, labels).item()
     nll = negative_log_likelihood(probs, labels).item()
+    boundary_brier = boundary_brier_score(probs, labels, wb).item()
+    boundary_nll = boundary_negative_log_likelihood(probs, labels, wb).item()
     return {
+        "boundary_brier": boundary_brier,
+        "boundary_nll": boundary_nll,
         "ece": ece,
         "bece": bece,
         "ba_ece": ba_ece,
@@ -164,6 +193,9 @@ def main(cfg: DictConfig) -> None:
     model.to(device)
 
     ckpt = load_checkpoint(Path(to_absolute_path(str(checkpoint_path))))
+    trained_as = (ckpt.get("provenance") or {}).get("experiment")
+    if trained_as is not None and trained_as != config.get("experiment_name"):
+        raise ValueError(f"Checkpoint was trained as {trained_as!r}, config is {config.get('experiment_name')!r}.")
     model.load_state_dict(ckpt["model_state_dict"])
 
     # Build SOURCE validation loader only (source-only protocol).
@@ -191,7 +223,13 @@ def main(cfg: DictConfig) -> None:
     top_percent = float(eval_cfg.get("boundary_support", {}).get("top_percent", 20.0)) if isinstance(eval_cfg, dict) else 20.0
     tace_threshold = float(eval_cfg.get("tace", {}).get("threshold", 1.0e-3)) if isinstance(eval_cfg, dict) else 1.0e-3
 
-    logits, labels, wb = _collect_val_tensors(model, val_loader, device, sigma_b=sigma_b, boundary_mode=boundary_mode)
+    needs_projector = any(str(m).lower() == "posthoc_projector" for m in methods)
+    val_features: List[torch.Tensor] | None = [] if needs_projector else None
+    val_groups: List[str] | None = [] if needs_projector else None
+    logits, labels, wb = _collect_val_tensors(
+        model, val_loader, device, sigma_b=sigma_b, boundary_mode=boundary_mode,
+        features_out=val_features, groups_out=val_groups,
+    )
 
     # Fit calibrator(s) on source-val only.
     results: Dict[str, Any] = {"checkpoint": str(checkpoint_path), "methods": {}}
@@ -217,6 +255,17 @@ def main(cfg: DictConfig) -> None:
             probs = cal.transform(logits)
         elif m == "lts":
             raise RuntimeError(LOCAL_TS_PROTOCOL_BLOCK_MESSAGE)
+        elif m == "posthoc_projector":
+            fit_cfg = PosthocProjectorConfig(
+                **{"seed": int(config.get("seed", 0)), **(config.get("posthoc_projector", {}) or {})})
+            features = torch.cat(val_features, dim=0)
+            cal, record = fit_posthoc_projector(features, logits.cpu(), labels.cpu(), val_groups, fit_cfg, device)
+            torch.save({"state_dict": cal.state_dict(), "fit": record}, output_dir / "posthoc_projector.pt")
+            bs = fit_cfg.batch_size
+            probs = torch.cat([
+                apply_posthoc_projector(cal, features[i:i + bs].to(device), logits[i:i + bs].to(device)).to(logits.device)
+                for i in range(0, logits.shape[0], bs)], dim=0)
+            artifacts = PostHocFitArtifacts(method="posthoc_projector", params=record)
         elif m == "histbin":
             cal = HistogramBinningCalibrator(n_bins=ece_bins)
             artifacts = cal.fit(torch.sigmoid(logits), labels)
@@ -238,12 +287,26 @@ def main(cfg: DictConfig) -> None:
             raise ValueError(
                 "Target post-hoc evaluation requires an explicit nonempty eval_datasets list."
             )
-        for ds_name in datasets:
-            try:
-                ds_config = _resolve_eval_dataset_config(config, ds_name)
-                dataset = build_dataset(ds_config, split="test")
-            except (FileNotFoundError, KeyError):
-                continue
+        # Same dataset resolution as crisp.scripts.evaluate (explicit eval_data
+        # entries or auto-discovered local test folders). A missing target dataset
+        # fails loudly: silently skipping it would let a table be generated from
+        # an incomplete evaluation.
+        from crisp.data.evaluation_membership import validate_evaluation_membership
+        from crisp.protocol import (
+            validate_current_evaluation_membership_mode,
+            validate_current_evaluation_protocol,
+        )
+        from crisp.scripts.evaluate import _resolve_eval_dataset_entries, apply_evaluation_membership
+        validate_current_evaluation_protocol(config)
+        for ds_name, ds_config in _resolve_eval_dataset_entries(config):
+            ds_config = apply_evaluation_membership(config, ds_name, ds_config)
+            dataset = build_dataset(ds_config, split="test")
+            membership = getattr(dataset, "evaluation_membership_provenance", None)
+            if not isinstance(membership, dict) or membership["sample_count"] != len(dataset):
+                raise ValueError(f"Post-hoc dataset {ds_name} has no valid membership provenance.")
+            validate_evaluation_membership(membership)
+            validate_current_evaluation_membership_mode(config, ds_name, membership)
+            save_json(output_dir / f"{ds_name}.membership.json", membership)
             tgt_data_cfg = ds_config.get("source_data", {})
             loader = DataLoader(
                 dataset,
@@ -254,8 +317,10 @@ def main(cfg: DictConfig) -> None:
             )
 
             # Collect logits/labels/wb on target for consistent metric computation (no fitting).
+            head_probs: List[torch.Tensor] = []
             tgt_logits, tgt_labels, tgt_wb = _collect_val_tensors(
-                model, loader, device, sigma_b=sigma_b, boundary_mode=boundary_mode
+                model, loader, device, sigma_b=sigma_b, boundary_mode=boundary_mode,
+                head=fitted_calibrators.get("posthoc_projector"), head_probs_out=head_probs,
             )
 
             for m in methods:
@@ -267,8 +332,10 @@ def main(cfg: DictConfig) -> None:
                     raise RuntimeError(LOCAL_TS_PROTOCOL_BLOCK_MESSAGE)
                 elif m == "histbin":
                     probs = calibrator.transform(torch.sigmoid(tgt_logits))
+                elif m == "posthoc_projector":
+                    probs = torch.cat(head_probs, dim=0).to(tgt_logits.device)
                 else:
-                    continue
+                    raise ValueError(f"No target transform for post-hoc method '{m}'.")
 
                 metrics = _compute_metrics_from_probs(
                     probs, tgt_labels, tgt_wb, ece_bins, top_percent, tace_threshold

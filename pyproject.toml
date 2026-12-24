@@ -12,6 +12,9 @@ requires-python = ">=3.10"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"crisp.data" = ["clinicdb_sequences.csv"]
+
 [tool.black]
 line-length = 100
 

@@ -1,0 +1,25 @@
+# Three-teacher pool for the M = 3 aggregation study (E12, E13; U-Net student), strictly
+# source-only: T01 (UACANet-L), T02 (Polyp-PVT), T03 (PraNet, Res2Net-50).
+# T03 is trained with the E00 PraNet recipe on seed 2031, a seed no student uses.
+teachers:
+  - enabled: true
+    name: uacanet_l
+    model: uacanet_l
+    model_config: {name: uacanet, in_channels: 3, num_classes: 1, channels: 256, output_stride: 16, pretrained: false}
+    checkpoint: ${oc.env:CRISP_SOURCE_TEACHER_UACANET_L_CKPT,${oc.env:CRISP_OUTPUT_ROOT}/checkpoints/v2_T01_uacanet/seed_2026/best.pt}
+    provenance: source_only_retrained
+    checkpoint_loading: {strict: true, state_dict_keys: [model_state_dict, state_dict, model, net], prefixes_to_strip: ["module.", "model."]}
+  - enabled: true
+    name: polyp_pvt
+    model: polyp_pvt
+    model_config: {name: polyp_pvt, in_channels: 3, num_classes: 1, channel: 32}
+    checkpoint: ${oc.env:CRISP_SOURCE_TEACHER_POLYP_PVT_CKPT,${oc.env:CRISP_OUTPUT_ROOT}/checkpoints/v2_T02_polyp_pvt/seed_2026/best.pt}
+    provenance: source_only_retrained
+    checkpoint_loading: {strict: true, state_dict_keys: [model_state_dict, state_dict, model, net], prefixes_to_strip: ["module.", "model."]}
+  - enabled: true
+    name: pranet_t03
+    model: pranet
+    model_config: {name: pranet, in_channels: 3, num_classes: 1, channel: 32}
+    checkpoint: ${oc.env:CRISP_SOURCE_TEACHER_PRANET_CKPT,${oc.env:CRISP_OUTPUT_ROOT}/checkpoints/v2_T03_pranet/seed_2031/best.pt}
+    provenance: source_only_retrained
+    checkpoint_loading: {strict: true, state_dict_keys: [model_state_dict, state_dict, model, net], prefixes_to_strip: ["module.", "model."]}

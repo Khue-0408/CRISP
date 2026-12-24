@@ -15,13 +15,19 @@ The trainer is designed to keep high-level control flow explicit and debuggable.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import math
+import os
+import random
 import shutil
-from dataclasses import dataclass
+import time
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -57,7 +63,11 @@ from crisp.modules.posterior_target import (
     compute_boundary_posterior_target,
 )
 from crisp.modules.solver import solve_alpha_star
-from crisp.modules.teacher_posterior import aggregate_teacher_posterior, teacher_robustness_posterior
+from crisp.modules.geometry_posterior import geometry_posterior
+from crisp.modules.corruptions import corrupt_annotation, corrupt_teachers
+from crisp.modules.losses import amortization_gap_diagnostics, masking_diagnostics
+from crisp.modules.teacher_native_losses import build_teacher_native_loss
+from crisp.modules.teacher_posterior import aggregate_teacher_posterior
 from crisp.utils.logging import log_metrics
 from crisp.utils.provenance import checkpoint_provenance, run_provenance
 
@@ -277,6 +287,16 @@ class Trainer:
             "allow_self_ensemble_teacher",
             False,
         )
+        # CRISP v2 controls.
+        # projector_grad_source decides which objectives update the projector:
+        #   "task+amort" (full CRISP), "task" (beta=0 matched control, implicit
+        #   optimization only), "amort" (explicit optimizer regression only:
+        #   BCE and Dice see sg[alpha_hat]; the identity prior is kept).
+        self.projector_grad_source = str(method.get("projector_grad_source", "task+amort"))
+        if self.projector_grad_source not in {"task+amort", "task", "amort"}:
+            raise ValueError(f"Unknown projector_grad_source '{self.projector_grad_source}'.")
+        if self.projector_grad_source == "amort" and not self.use_amortization_loss:
+            raise ValueError("projector_grad_source='amort' requires use_amortization_loss=true.")
 
         # Training config.
         train_cfg = config.get("training", {})
@@ -284,9 +304,39 @@ class Trainer:
         self.epochs = int(train_cfg.get("total_epochs", train_cfg.get("epochs", 100)))
         self.mixed_precision = train_cfg.get("mixed_precision", False)
         self.gradient_clip_norm = train_cfg.get("gradient_clip_norm", 0.0)
+        # 'norm' (students) or 'value' (clip_gradient of the PraNet/UACANet/
+        # Polyp-PVT code bases, used only by the teacher recipes T01/T02).
+        self.gradient_clip_mode = str(train_cfg.get("gradient_clip_mode", "norm")).lower()
+        if self.gradient_clip_mode not in {"norm", "value"}:
+            raise ValueError(f"Unknown gradient_clip_mode {self.gradient_clip_mode!r}.")
         self.require_validation = bool(train_cfg.get("require_validation", False))
         self.optimizer_name = str(train_cfg.get("optimizer", "adamw")).lower()
         self.scheduler_name = str(train_cfg.get("scheduler", "cosine")).lower()
+        self.scheduler_cfg = dict(train_cfg.get("scheduler_params", {}) or {})
+        # Checkpoint selection considers only epochs >= selection_min_epoch
+        # (1-based), identically for every arm. For CRISP arms an earlier
+        # epoch would deploy a projector that has never been trained.
+        self.selection_min_epoch = int(train_cfg.get("selection_min_epoch", 1))
+        self.keep_selection_candidates = bool(train_cfg.get("keep_selection_candidates", False))
+        self.max_nonfinite_steps = int(train_cfg.get("max_nonfinite_steps", 20))
+        self.periodic_checkpoint_every = int(train_cfg.get("periodic_checkpoint_every", 0))
+        # Rolling full state (weights, optimizer, scheduler, scaler, selection)
+        # for resuming after a time limit or preemption; 0 disables it.
+        self.last_checkpoint_every = int(train_cfg.get("last_checkpoint_every", 1))
+        # Optimizer step every k micro-batches (loss averaged over them). T01
+        # uses 2 x 16 for the original batch of 32 on a 16 GB GPU.
+        self.grad_accum_steps = int(train_cfg.get("grad_accum_steps", 1))
+        if self.grad_accum_steps < 1:
+            raise ValueError("training.grad_accum_steps must be >= 1.")
+        self._nonfinite_steps = 0
+        self.log_amortization_gap = bool(
+            config.get("crisp", {}).get("diagnostics", {}).get("amortization_gap", True)
+        )
+        teacher_training_cfg = config.get("teacher_training") or {}
+        native_name = teacher_training_cfg.get("native_loss") if isinstance(teacher_training_cfg, dict) else None
+        self.teacher_training_native_loss = (
+            build_teacher_native_loss(str(native_name)) if native_name else None
+        )
 
         # CRISP hyperparameters.
         crisp_cfg = config.get("crisp", {})
@@ -310,29 +360,12 @@ class Trainer:
         teacher_cfg = crisp_cfg.get("teacher", {})
         self.tau = teacher_cfg.get("tau", 1.0)
         self.gamma = teacher_cfg.get("gamma", 1.5)
+        self.teacher_aggregation = str(teacher_cfg.get("aggregation", "weighted"))
+        self.geometry_tau = float(crisp_cfg.get("geometry_target", {}).get("tau_g", 2.0))
+        # Robustness studies; disabled by default.
+        self.teacher_corruption = dict(teacher_cfg.get("corruption", {}) or {})
+        self.annotation_noise = dict(crisp_cfg.get("annotation_noise", {}) or {})
         self.strict_teacher_requirement = teacher_cfg.get("strict", True)
-        robustness_cfg = teacher_cfg.get("robustness", {})
-        self.teacher_robustness_enabled = bool(robustness_cfg.get("enabled", False))
-        self.teacher_robustness_mode = robustness_cfg.get("aggregation", "weighted")
-        self.teacher_robustness_std = float(robustness_cfg.get("logit_noise_std", 1.0))
-        if self.teacher_robustness_enabled:
-            if not self.use_teachers or self.target_mode != "boundary_posterior":
-                raise ValueError("Teacher robustness requires boundary-posterior teachers.")
-            if [entry.get("name") for entry in config.get("teacher_pool", {}).get("teachers", [])] != [
-                "uacanet_l", "polyp_pvt", "sammamba",
-            ]:
-                raise ValueError("Teacher robustness requires UACANet-L, Polyp-PVT, SAM-Mamba in order.")
-            if teacher_cfg.get("teacher_names") != ["uacanet_l", "polyp_pvt", "sammamba"]:
-                raise ValueError("Teacher robustness names must match its three-teacher pool.")
-            if robustness_cfg.get("degraded_teacher") != "sammamba" \
-                    or robustness_cfg.get("distribution") != "gaussian" \
-                    or robustness_cfg.get("seed_keys") != ["seed", "dataset_name", "image_id"]:
-                raise ValueError("Teacher robustness corruption/identity config is not manuscript-aligned.")
-            if self.teacher_robustness_mode not in {"weighted", "equal_average"}:
-                raise ValueError("Unknown teacher robustness aggregation mode.")
-            if self.teacher_robustness_std != 1.0:
-                raise ValueError("Teacher robustness requires logit-noise std=1.0.")
-
         # Solver config.
         solver_cfg = crisp_cfg.get("solver", {})
         self.newton_steps = solver_cfg.get("newton_steps", 3)
@@ -377,8 +410,18 @@ class Trainer:
                 "Amortization loss requires a learnable projector. Disable "
                 "`use_amortization_loss` for projector-free ablations."
             )
-        if self.target_mode not in {"hard_label", "boundary_posterior"}:
+        if self.target_mode not in {"hard_label", "boundary_posterior", "geometry_posterior", "boundary_hard"}:
             raise ValueError(f"Unknown target_mode '{self.target_mode}'.")
+
+    @staticmethod
+    def _stable_ids(batch: Dict[str, Any], batch_size: int) -> list[str]:
+        meta = batch.get("meta", {})
+        ids, datasets = meta.get("image_id"), meta.get("dataset_name")
+        if not isinstance(ids, (list, tuple)) or len(ids) != batch_size:
+            raise ValueError("Corruption studies require stable meta.image_id per image.")
+        if not isinstance(datasets, (list, tuple)) or len(datasets) != batch_size:
+            datasets = ["unknown"] * batch_size
+        return [f"{d}/{i}" for d, i in zip(datasets, ids)]
 
     def _warmup_factor(self, epoch: int) -> float:
         """Linear warmup factor for λ, μ, β in early epochs (§15)."""
@@ -444,10 +487,10 @@ class Trainer:
         """
         Build AdamW optimizer with separate lr for student and projector (§15).
         """
-        if self.optimizer_name != "adamw":
+        if self.optimizer_name not in {"adamw", "adam"}:
             raise ValueError(
                 f"Unsupported optimizer '{self.optimizer_name}'. "
-                "The current CRISP protocol supports only AdamW."
+                "Students use AdamW; Adam exists only for the UACANet teacher recipe (T01)."
             )
         train_cfg = self.config.get("training", {})
         lr_student = train_cfg.get("lr_student", 1e-4)
@@ -462,6 +505,8 @@ class Trainer:
                 {"params": self.projector.parameters(), "lr": lr_projector}
             )
 
+        if self.optimizer_name == "adam":
+            return torch.optim.Adam(param_groups, weight_decay=wd)
         return torch.optim.AdamW(param_groups, weight_decay=wd)
 
     def build_scheduler(self, optimizer: torch.optim.Optimizer) -> Any:
@@ -471,6 +516,22 @@ class Trainer:
         if self.scheduler_name == "cosine":
             return torch.optim.lr_scheduler.CosineAnnealingLR(
                 optimizer, T_max=self.epochs, eta_min=1e-6
+            )
+        if self.scheduler_name == "poly":
+            # UACANet recipe: lr * (1 - e/E)^gamma per epoch, floored at min_lr.
+            gamma = float(self.scheduler_cfg.get("gamma", 0.9))
+            floor = float(self.scheduler_cfg.get("min_lr", 1e-7))
+            bases = [g["lr"] for g in optimizer.param_groups]
+            return torch.optim.lr_scheduler.LambdaLR(
+                optimizer,
+                [lambda e, b=b: max(floor / b, (1.0 - e / self.epochs) ** gamma) for b in bases],
+            )
+        if self.scheduler_name == "step":
+            # Polyp-PVT recipe: multiply by gamma every step_size epochs.
+            return torch.optim.lr_scheduler.StepLR(
+                optimizer,
+                step_size=int(self.scheduler_cfg.get("step_size", 50)),
+                gamma=float(self.scheduler_cfg.get("gamma", 0.1)),
             )
         if self.scheduler_name in {"none", "off", "disabled"}:
             return None
@@ -500,13 +561,18 @@ class Trainer:
         ):
             view1_output = self.model(prepared.view1_images)
             view2_output = self.model(prepared.view2_images)
+            # Same rule as train_one_step: losses in float32, forward in AMP.
+            view1_logits = view1_output.logits.float()
+            view2_logits = view2_output.logits.float()
 
             final_losses = baseline_bce_dice_loss(
-                view1_output.logits, prepared.view1_masks
+                view1_logits, prepared.view1_masks
             )
             final_loss = final_losses["loss"]
             native_aux = (
-                pranet_native_side_losses(view1_output.aux, prepared.view1_masks)
+                pranet_native_side_losses(
+                    {k: v.float() for k, v in view1_output.aux.items()}, prepared.view1_masks
+                )
                 if isinstance(self.model, PraNet)
                 else None
             )
@@ -519,7 +585,7 @@ class Trainer:
             z1_inverse = torch.stack(
                 [
                     inverse_align_bwcr_tensor(
-                        view1_output.logits[index],
+                        view1_logits[index],
                         pair.view_0.record.geometry,
                         interpolation="bilinear",
                     )
@@ -529,7 +595,7 @@ class Trainer:
             z2_inverse = torch.stack(
                 [
                     inverse_align_bwcr_tensor(
-                        view2_output.logits[index],
+                        view2_logits[index],
                         pair.view_1.record.geometry,
                         interpolation="bilinear",
                     )
@@ -586,17 +652,36 @@ class Trainer:
 
         images = batch["image"].to(self.device)
         masks = batch["mask"].to(self.device)
+        if self.annotation_noise.get("enabled"):
+            # Joint annotation noise on the *training* mask, before any target,
+            # boundary field or baseline loss is built (applies to every arm).
+            masks = corrupt_annotation(
+                masks, self._stable_ids(batch, masks.shape[0]), self.seed,
+                max_radius=int(self.annotation_noise.get("max_radius", 3)),
+                n_flip_boxes=int(self.annotation_noise.get("n_flip_boxes", 1)),
+                flip_side=int(self.annotation_noise.get("flip_side", 24)),
+            )
 
         with torch.amp.autocast(
             device_type=self.amp_device_type,
             enabled=self.mixed_precision and self.amp_device_type == "cuda",
         ):
             # --- Student forward ---
+            if self.teacher_training_native_loss is not None:
+                native = self.teacher_training_native_loss(self.model, images, masks)
+                return TrainStepOutput(
+                    loss=native["loss"],
+                    logs={k: v.item() for k, v in native.items()},
+                )
             out = self.model(images)
-            logits = out.logits       # [B,1,H,W] — raw z, keeps gradients
-            features = out.features   # decoder features for projector
+            # Forward passes may run in float16; every loss, target, solver and
+            # diagnostic below is computed in float32 (see test_amp_safety).
+            logits = out.logits.float()  # [B,1,H,W] — raw z, keeps gradients
+            features = out.features      # decoder features for projector
             native_aux = (
-                pranet_native_side_losses(out.aux, masks)
+                pranet_native_side_losses(
+                    {k: v.float() for k, v in out.aux.items()}, masks
+                )
                 if isinstance(self.model, PraNet) else None
             )
 
@@ -635,41 +720,31 @@ class Trainer:
                 })
                 return _training_output_with_native_aux(loss_dict["loss"], logs, native_aux)
 
+            ids = self._stable_ids(batch, images.shape[0]) if self.teacher_corruption.get("enabled") else None
             # 1. Boundary weighting field.
             wb = compute_boundary_weight(masks, sigma_b=self.sigma_b, mode=self.boundary_mode)
             wb = wb.to(self.device)
 
             # 2. Target construction.
             lam = self.lambda_value * float(schedule["lambda_factor"])
-            teacher_diagnostics = None
             if self.target_mode == "boundary_posterior":
                 if self.use_teachers and self.teacher_ensemble is not None:
-                    if self.teacher_robustness_enabled:
-                        meta = batch.get("meta", {})
-                        ids = meta.get("image_id")
-                        datasets = meta.get("dataset_name")
-                        if not isinstance(ids, (list, tuple)) or not isinstance(datasets, (list, tuple)) \
-                                or len(ids) != images.shape[0] or len(datasets) != images.shape[0] \
-                                or any(not isinstance(value, str) or not value for value in (*ids, *datasets)):
-                            raise ValueError("Teacher robustness requires stable dataset_name/image_id per image.")
-                        stable_ids = [f"{dataset}/{image_id}" for dataset, image_id in zip(datasets, ids)]
-                        teacher_logits = self.teacher_ensemble.forward_logits(images)
-                        pT, teacher_diagnostics = teacher_robustness_posterior(
-                            teacher_logits,
-                            stable_ids,
-                            self.seed,
-                            mode=self.teacher_robustness_mode,
-                            tau=self.tau,
-                            gamma=self.gamma,
-                            std=self.teacher_robustness_std,
+                    teacher_probs = self.teacher_ensemble(images)
+                    if self.teacher_corruption.get("enabled"):
+                        teacher_probs = corrupt_teachers(
+                            teacher_probs, ids, self.seed,
+                            kind=str(self.teacher_corruption["kind"]),
+                            correlated=bool(self.teacher_corruption.get("correlated", False)),
+                            radius=int(self.teacher_corruption.get("radius", 5)),
+                            n_boxes=int(self.teacher_corruption.get("n_boxes", 2)),
+                            side=int(self.teacher_corruption.get("side", 48)),
                         )
-                    else:
-                        teacher_probs = self.teacher_ensemble(images)
-                        pT, _ = aggregate_teacher_posterior(
-                            teacher_probs,
-                            tau=self.tau,
-                            gamma=self.gamma,
-                        )
+                    pT, _ = aggregate_teacher_posterior(
+                        teacher_probs,
+                        tau=self.tau,
+                        gamma=self.gamma,
+                        mode=self.teacher_aggregation,
+                    )
                 elif self.allow_self_ensemble_teacher:
                     pT = torch.sigmoid(logits.detach())
                 else:
@@ -683,18 +758,35 @@ class Trainer:
                     pT.detach(),
                     lambda_value=lam,
                 )
+            elif self.target_mode == "geometry_posterior":
+                # Teacher-free matched control: annotation-geometry posterior.
+                pT = geometry_posterior(masks, tau_g=self.geometry_tau)
+                t_star = compute_boundary_posterior_target(masks, wb, pT, lambda_value=lam)
+            elif self.target_mode == "boundary_hard":
+                # p_T := y. t* = y exactly, but the boundary weighting of the
+                # task loss and the projection are kept.
+                pT = masks.float()
+                t_star = compute_boundary_posterior_target(masks, wb, pT, lambda_value=lam)
             else:
                 t_star = masks.float()
             t_eps = clip_posterior_target(t_star, eps_target=self.eps_target)
 
             # 4. Projector forward or identity alpha.
             if self.use_projector and self.projector is not None:
-                alpha_hat = self.projector(features, logits)
+                alpha_hat = self.projector(features, logits).float()
             else:
                 alpha_hat = torch.ones_like(logits)
 
             # 5. Calibrated probability.
-            p_tilde = calibrate_logits_with_alpha(logits, alpha_hat)
+            # With projector_grad_source="amort" (E05) BCE and Dice see
+            # sg[alpha_hat]: the data fit reaches the projector only through
+            # explicit regression. The identity prior mu (1-w_b)(alpha_hat-1)^2
+            # keeps its gradient in every variant; without it the projector would
+            # receive no signal at all where w_b = 0 and E05-E04 would mix the
+            # source of supervision with an unanchored interior.
+            amort_only = self.use_projector and self.projector_grad_source == "amort"
+            alpha_for_task = alpha_hat.detach() if amort_only else alpha_hat
+            p_tilde = calibrate_logits_with_alpha(logits, alpha_for_task)
 
             # 6. Task loss.
             mu_w = self.mu_value * float(schedule["mu_factor"])
@@ -709,9 +801,27 @@ class Trainer:
                 eta_dice=self.eta_dice,
                 apply_boundary_weight=self.use_boundary_weighted_task,
                 apply_identity_regularization=self.use_identity_regularization,
+                scaled_logits=alpha_for_task * logits,
             )
 
             solver_diag: Dict[str, torch.Tensor] = {}
+            mask_diag: Dict[str, torch.Tensor] = (
+                masking_diagnostics(logits, wb, zeta=self.zeta, zmax=self.zmax)
+                if self.use_projector else {}
+            )
+            if not self.use_amortization_loss and self.use_projector and self.log_amortization_gap:
+                # Task-only arms (E04): alpha* is computed for the gap
+                # diagnostic only; it never enters the loss.
+                with torch.no_grad():
+                    alpha_star_diag, _ = solve_alpha_star(
+                        logits, t_eps, wb, lambda_value=lam, mu_value=mu_w,
+                        alpha_min=self.alpha_min, alpha_max=self.alpha_max,
+                        zmax=self.zmax, zeta=self.zeta,
+                        newton_steps=self.newton_steps, bisection_steps=self.bisection_steps,
+                    )
+                    solver_diag = dict(amortization_gap_diagnostics(
+                        alpha_hat, alpha_star_diag, wb, logits, zeta=self.zeta, zmax=self.zmax,
+                    ))
             if self.use_amortization_loss:
                 # 7. Detached local solver for alpha*.
                 alpha_star, solver_diag = solve_alpha_star(
@@ -739,17 +849,21 @@ class Trainer:
                     zmax=self.zmax,
                 )
 
+                if self.log_amortization_gap:
+                    with torch.no_grad():
+                        solver_diag = {**solver_diag, **amortization_gap_diagnostics(
+                            alpha_hat, alpha_star, wb, logits, zeta=self.zeta, zmax=self.zmax,
+                        )}
+
                 # 9. Total CRISP loss.
                 total_dict = crisp_total_loss(task_dict, amort_dict, beta_value=beta_w)
             else:
                 total_dict = {"loss": task_dict["task_loss"], **task_dict}
 
         logs = {k: v.item() for k, v in total_dict.items() if v.ndim == 0}
-        if teacher_diagnostics is not None:
-            logs["teacher/degraded_mean_weight"] = teacher_diagnostics[
-                "degraded_mean_weight"
-            ].item()
         logs.update({f"solver/{k}": v.item() for k, v in solver_diag.items()})
+        if self.use_crisp:
+            logs.update({k: v.item() for k, v in locals().get("mask_diag", {}).items()})
         logs.update({
             "schedule/phase_id": float(schedule["phase_id"]),
             "schedule/lambda_factor": float(schedule["lambda_factor"]),
@@ -767,22 +881,51 @@ class Trainer:
 
         optimizer = self._optimizer
         all_logs: list[Dict[str, float]] = []
+        accum = self.grad_accum_steps
+        # An incomplete last group is dropped, like drop_last at the effective batch.
+        usable = (len(dataloader) // accum) * accum if accum > 1 else None
 
+        optimizer.zero_grad()
+        micro = 0
         for step, batch in enumerate(dataloader):
-            optimizer.zero_grad()
+            if usable is not None and step >= usable:
+                break
             output = self.train_one_step(batch, epoch, step)
+            if not torch.isfinite(output.loss.detach()):
+                # A non-finite loss is a bug, not an overflow: GradScaler would
+                # silently skip the step and the run would look healthy.
+                self._nonfinite_steps += 1
+                logger.error("Non-finite loss at epoch %d step %d: %s",
+                             epoch + 1, step, output.logs)
+                if self._nonfinite_steps >= self.max_nonfinite_steps:
+                    raise FloatingPointError(
+                        f"{self._nonfinite_steps} non-finite training losses; aborting run."
+                    )
+                optimizer.zero_grad()
+                micro = 0
+                continue
 
-            self.scaler.scale(output.loss).backward()
+            self.scaler.scale(output.loss / accum).backward()
+            all_logs.append(output.logs)
+            micro += 1
+            if micro < accum:
+                continue
+            micro = 0
+
             if self.gradient_clip_norm > 0:
                 self.scaler.unscale_(optimizer)
                 params = list(self.model.parameters())
                 if self.projector is not None:
                     params += list(self.projector.parameters())
-                nn.utils.clip_grad_norm_(params, self.gradient_clip_norm)
+                if self.gradient_clip_mode == "value":
+                    nn.utils.clip_grad_value_(params, self.gradient_clip_norm)
+                else:
+                    norm = nn.utils.clip_grad_norm_(params, self.gradient_clip_norm)
+                    if torch.isfinite(norm):   # inf only on a scaler overflow step
+                        all_logs[-1] = {**all_logs[-1], "grad_norm": float(norm)}
             self.scaler.step(optimizer)
             self.scaler.update()
-
-            all_logs.append(output.logs)
+            optimizer.zero_grad()
 
         if self._scheduler is not None:
             self._scheduler.step()
@@ -802,12 +945,14 @@ class Trainer:
         best_bece: Optional[float] = None,
         best_epoch: Optional[int] = None,
         selection_metric: str = SELECTION_METRIC,
+        full: bool = False,
     ) -> Dict[str, Any]:
         """
         Build a reproducibility-focused checkpoint payload.
 
-        This preserves the exact composed config, optimizer/scheduler/scaler
-        states, and the run seed so checkpoints remain resumable and auditable.
+        best.pt / final.pt hold weights, config, metrics and provenance. The
+        optimizer, scheduler and scaler states (three times the size) are added
+        only for the rolling last.pt (``full=True``), the file runs resume from.
         """
         if self.run_record is None:
             self.run_record = run_provenance(self.config)
@@ -825,11 +970,13 @@ class Trainer:
             "projector_state_dict": (
                 self.projector.state_dict() if self.projector is not None else None
             ),
-            "optimizer_state_dict": self._optimizer.state_dict(),
-            "scheduler_state_dict": (
-                self._scheduler.state_dict() if self._scheduler is not None else None
-            ),
-            "grad_scaler_state_dict": self.scaler.state_dict(),
+            **({
+                "optimizer_state_dict": self._optimizer.state_dict(),
+                "scheduler_state_dict": (
+                    self._scheduler.state_dict() if self._scheduler is not None else None
+                ),
+                "grad_scaler_state_dict": self.scaler.state_dict(),
+            } if full else {}),
             "config": self.config,
             "train_metrics": train_metrics,
             "val_metrics": val_metrics,
@@ -840,6 +987,14 @@ class Trainer:
             "selection_metric": selection_metric,
             "provenance": checkpoint_provenance(self.run_record, epoch, selection),
         }
+
+    @staticmethod
+    def _append_jsonl(output_dir: Any, record: Dict[str, Any]) -> None:
+        """Append one machine-readable log line (epoch metrics) to train_log.jsonl."""
+        clean = {k: (float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v)
+                 for k, v in record.items()}
+        with open(Path(output_dir) / "train_log.jsonl", "a") as handle:
+            handle.write(json.dumps(clean) + "\n")
 
     @staticmethod
     def _validation_candidate(epoch: int, val_metrics: Dict[str, float]) -> _ValidationCandidate:
@@ -872,8 +1027,65 @@ class Trainer:
         )
         return min(eligible, key=lambda candidate: (candidate.bece, -candidate.dice, candidate.epoch))
 
+    def _prune_selection_candidates(
+        self, candidates: Sequence[_ValidationCandidate], candidate_paths: dict[int, Path],
+        selected_epoch: int,
+    ) -> None:
+        """Delete candidate checkpoints that can no longer be selected.
+
+        A candidate leaves the B-F1 window for good once the running best B-F1
+        exceeds its value by more than the window, so its file is dead weight
+        (PraNet: ~130 MB per file, up to 95 eligible epochs per run).
+        """
+        if self.keep_selection_candidates or not candidates:
+            return
+        b_max = max(candidate.boundary_f1 for candidate in candidates)
+        for candidate in candidates:
+            path = candidate_paths.get(candidate.epoch)
+            if path is None or candidate.epoch == selected_epoch:
+                continue
+            if candidate.boundary_f1 < b_max - BOUNDARY_F1_WINDOW and path.exists():
+                path.unlink()
+                candidate_paths.pop(candidate.epoch, None)
+
+    def _seed_epoch(self, epoch: int) -> None:
+        """Reseed every RNG from (seed, epoch).
+
+        Data order, augmentation and dropout of an epoch then depend only on the
+        seed and the epoch: a resumed run replays exactly the epochs an
+        uninterrupted one would have run, and all arms of a host see the same
+        batches for the same seed, which is what the seed-paired statistics assume.
+        """
+        digest = hashlib.sha256(f"{self.seed}:{epoch}".encode()).digest()
+        value = int.from_bytes(digest[:8], "big") % (2 ** 63)
+        torch.manual_seed(value)
+        np.random.seed(value % (2 ** 32))
+        random.seed(value)
+
+    def _restore(self, state: Dict[str, Any], output_dir: Path) -> list[_ValidationCandidate]:
+        """Restore a rolling checkpoint and discard anything newer than it."""
+        self.model.load_state_dict(state["model_state_dict"])
+        if self.projector is not None:
+            self.projector.load_state_dict(state["projector_state_dict"])
+        self._optimizer.load_state_dict(state["optimizer_state_dict"])
+        if self._scheduler is not None:
+            self._scheduler.load_state_dict(state["scheduler_state_dict"])
+        self.scaler.load_state_dict(state["grad_scaler_state_dict"])
+        self._nonfinite_steps = int(state["fit_state"]["nonfinite_steps"])
+        done = int(state["epoch"])
+        for path in output_dir.glob("selection_epoch_*.pt"):
+            if int(path.stem.rsplit("_", 1)[1]) > done + 1:
+                path.unlink()
+        log = output_dir / "train_log.jsonl"
+        if log.exists():
+            kept = [line for line in log.read_text().splitlines()
+                    if line.strip() and int(json.loads(line)["epoch"]) <= done + 1]
+            log.write_text("".join(line + "\n" for line in kept))
+        return [_ValidationCandidate(**c) for c in state["fit_state"]["candidates"]]
+
     def fit(
-        self, train_loader: Any, val_loader: Optional[Any] = None
+        self, train_loader: Any, val_loader: Optional[Any] = None,
+        resume_state: Optional[Dict[str, Any]] = None,
     ) -> None:
         """
         Run the full training loop across all epochs.
@@ -884,29 +1096,48 @@ class Trainer:
             Training dataloader.
         val_loader:
             Optional validation dataloader used for checkpoint selection.
+        resume_state:
+            Content of a rolling ``last.pt``; training continues at the next epoch.
+
+        Files written to ``output_dir``: ``best.pt`` (selected weights),
+        ``final.pt`` (weights after the last epoch), ``last.pt`` (rolling full
+        state, removed on completion), ``selection.json``, ``train_log.jsonl``
+        and, last of all, ``run_complete.json``.
         """
         self._optimizer = self.build_optimizer()
         self._scheduler = self.build_scheduler(self._optimizer)
 
-        output_dir = self.config.get("output_dir", "outputs")
-        best_val_metric = -float("inf")
-        best_boundary_f1: Optional[float] = None
-        best_bece: Optional[float] = None
-        best_epoch: Optional[int] = None
+        output_dir = Path(self.config.get("output_dir", "outputs"))
+        output_dir.mkdir(parents=True, exist_ok=True)
+        best: Optional[_ValidationCandidate] = None
         selection_metric = SELECTION_METRIC
         candidates: list[_ValidationCandidate] = []
         candidate_paths: dict[int, Path] = {}
+        start_epoch = 0
         if self.require_validation and val_loader is None:
             raise ValueError(
                 "This experiment requires a source-validation loader for current-protocol "
                 "checkpoint selection, but no validation loader was provided."
             )
-        if val_loader is not None and (Path(output_dir) / "best.pt").exists():
-            raise FileExistsError(f"Selection checkpoint already exists: {Path(output_dir) / 'best.pt'}")
+        if resume_state is None and val_loader is not None and (output_dir / "best.pt").exists():
+            raise FileExistsError(f"Selection checkpoint already exists: {output_dir / 'best.pt'}")
         if self.run_record is None:
             self.run_record = run_provenance(
                 self.config, train_dataset=getattr(train_loader, "dataset", None)
             )
+        if resume_state is not None:
+            candidates = self._restore(resume_state, output_dir)
+            start_epoch = int(resume_state["epoch"]) + 1
+            candidate_paths = {c.epoch: path for c in candidates
+                               if (path := output_dir / f"selection_epoch_{c.epoch + 1}.pt").exists()}
+            best = self._select_validation_candidate(candidates) if candidates else None
+            logger.info("Resuming after epoch %d (last.pt).", start_epoch)
+
+        def best_fields(candidate: Optional[_ValidationCandidate]) -> Dict[str, Any]:
+            if candidate is None:
+                return {"best_val_metric": -float("inf")}
+            return {"best_val_metric": candidate.boundary_f1, "best_boundary_f1": candidate.boundary_f1,
+                    "best_bece": candidate.bece, "best_epoch": candidate.epoch}
 
         train_batches = len(train_loader) if hasattr(train_loader, "__len__") else "unknown"
         val_batches = len(val_loader) if (val_loader is not None and hasattr(val_loader, "__len__")) else 0
@@ -920,7 +1151,7 @@ class Trainer:
             output_dir,
         )
 
-        for epoch in range(self.epochs):
+        for epoch in range(start_epoch, self.epochs):
             schedule = self._crisp_schedule_state(epoch) if self.use_crisp else {
                 "phase": "baseline",
                 "phase_id": 0,
@@ -937,9 +1168,24 @@ class Trainer:
                 float(schedule["lambda_factor"]),
                 float(schedule["beta_factor"]),
             )
+            self._seed_epoch(epoch)
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()
+            epoch_start = time.perf_counter()
             avg_logs = self.train_one_epoch(train_loader, epoch)
+            memory: Dict[str, float] = {}
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+                memory = {"gpu_peak_gb": torch.cuda.max_memory_reserved() / 2 ** 30}
+            epoch_seconds = time.perf_counter() - epoch_start
             logger.info("Epoch %d/%d — %s", epoch + 1, self.epochs, avg_logs)
             log_metrics(avg_logs, epoch, "train")
+            self._append_jsonl(output_dir, {"epoch": epoch + 1, "split": "train",
+                                            "phase": schedule["phase"],
+                                            "epoch_seconds": epoch_seconds,
+                                            "lr": self._optimizer.param_groups[0]["lr"],
+                                            "amp_scale": self.scaler.get_scale(),
+                                            **memory, **avg_logs})
 
             # Validation (if loader provided).
             if val_loader is not None:
@@ -949,48 +1195,70 @@ class Trainer:
                     val_loader, "val", projector_on=self.use_projector,
                 )
                 log_metrics(val_metrics, epoch, "val")
+                self._append_jsonl(output_dir, {"epoch": epoch + 1, "split": "val", **val_metrics})
 
                 candidate = self._validation_candidate(epoch, val_metrics)
-                candidates.append(candidate)
-                b_max = max(item.boundary_f1 for item in candidates)
-                if candidate.boundary_f1 >= b_max - BOUNDARY_F1_WINDOW:
-                    candidate_path = Path(output_dir) / f"selection_epoch_{epoch + 1}.pt"
-                    if candidate_path.exists():
-                        raise FileExistsError(f"Selection candidate already exists: {candidate_path}")
-                    save_checkpoint(
-                        candidate_path,
-                        self._checkpoint_state(
-                            epoch=epoch,
-                            train_metrics=avg_logs,
-                            val_metrics=val_metrics,
-                            best_val_metric=candidate.boundary_f1,
-                            best_boundary_f1=candidate.boundary_f1,
-                            best_bece=candidate.bece,
-                            best_epoch=candidate.epoch,
-                            selection_metric=selection_metric,
-                        ),
-                    )
-                    candidate_paths[epoch] = candidate_path
+                if epoch + 1 >= self.selection_min_epoch:
+                    candidates.append(candidate)
+                    b_max = max(item.boundary_f1 for item in candidates)
+                    if candidate.boundary_f1 >= b_max - BOUNDARY_F1_WINDOW:
+                        candidate_path = output_dir / f"selection_epoch_{epoch + 1}.pt"
+                        if candidate_path.exists():
+                            raise FileExistsError(f"Selection candidate already exists: {candidate_path}")
+                        save_checkpoint(
+                            candidate_path,
+                            self._checkpoint_state(
+                                epoch=epoch, train_metrics=avg_logs, val_metrics=val_metrics,
+                                selection_metric=selection_metric, **best_fields(candidate),
+                            ),
+                        )
+                        candidate_paths[epoch] = candidate_path
 
-                selected = self._select_validation_candidate(candidates)
-                if selected.epoch != best_epoch:
-                    best_boundary_f1 = selected.boundary_f1
-                    best_bece = selected.bece
-                    best_epoch = selected.epoch
-                    best_val_metric = selected.boundary_f1
-                    shutil.copyfile(candidate_paths[selected.epoch], Path(output_dir) / "best.pt")
+                    selected = self._select_validation_candidate(candidates)
+                    if best is None or selected.epoch != best.epoch:
+                        best = selected
+                        partial = output_dir / "best.pt.partial"
+                        shutil.copyfile(candidate_paths[selected.epoch], partial)
+                        os.replace(partial, output_dir / "best.pt")
+                        (output_dir / "selection.json").write_text(json.dumps({
+                            "selected_epoch": selected.epoch + 1, "rule": selection_metric,
+                            "val_boundary_f1": selected.boundary_f1, "val_bece": selected.bece,
+                            "val_dice": selected.dice,
+                            "selection_min_epoch": self.selection_min_epoch}, indent=2))
 
-            # Periodic checkpoint.
-            if (epoch + 1) % 10 == 0 or epoch == self.epochs - 1:
-                save_checkpoint(
-                    f"{output_dir}/epoch_{epoch + 1}.pt",
-                    self._checkpoint_state(
-                        epoch=epoch,
-                        train_metrics=avg_logs,
-                        best_val_metric=best_val_metric,
-                        best_boundary_f1=best_boundary_f1,
-                        best_bece=best_bece,
-                        best_epoch=best_epoch,
-                        selection_metric=selection_metric,
-                    ),
-                )
+            if self.last_checkpoint_every > 0 and (epoch + 1) % self.last_checkpoint_every == 0:
+                save_checkpoint(output_dir / "last.pt", {
+                    **self._checkpoint_state(epoch=epoch, train_metrics=avg_logs, full=True,
+                                             selection_metric=selection_metric, **best_fields(best)),
+                    "fit_state": {"candidates": [asdict(c) for c in candidates],
+                                  "nonfinite_steps": self._nonfinite_steps},
+                })
+            # Only after last.pt is on disk: a replayed epoch must find its files.
+            if best is not None:
+                self._prune_selection_candidates(candidates, candidate_paths, best.epoch)
+
+            every = self.periodic_checkpoint_every
+            if every > 0 and (epoch + 1) % every == 0:
+                save_checkpoint(output_dir / f"epoch_{epoch + 1}.pt", self._checkpoint_state(
+                    epoch=epoch, train_metrics=avg_logs, selection_metric=selection_metric,
+                    **best_fields(best)))
+            if epoch == self.epochs - 1:
+                save_checkpoint(output_dir / "final.pt", self._checkpoint_state(
+                    epoch=epoch, train_metrics=avg_logs, selection_metric=selection_metric,
+                    **best_fields(best)))
+
+        # best.pt is a copy of the selected candidate; the remaining in-window
+        # candidates are no longer needed.
+        if not self.keep_selection_candidates and (output_dir / "best.pt").is_file():
+            for path in output_dir.glob("selection_epoch_*.pt"):
+                path.unlink()
+
+        # Completion marker: the Slurm wrapper treats a run as finished only if
+        # this file exists (best.pt alone is written from the first eligible epoch).
+        (output_dir / "run_complete.json").write_text(json.dumps({
+            "epochs": self.epochs,
+            "selected_epoch": None if best is None else best.epoch + 1,
+            "selection_min_epoch": self.selection_min_epoch,
+            "nonfinite_steps": self._nonfinite_steps,
+        }, indent=2))
+        (output_dir / "last.pt").unlink(missing_ok=True)

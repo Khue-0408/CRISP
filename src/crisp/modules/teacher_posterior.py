@@ -9,7 +9,6 @@ through an entropy-and-agreement weighted barycenter.
 
 from __future__ import annotations
 
-import hashlib
 from typing import List, Tuple
 
 import torch
@@ -53,7 +52,7 @@ def compute_teacher_consensus(teacher_probs: List[torch.Tensor]) -> torch.Tensor
 
     """
     # Stack to [M, B, 1, H, W] and average over M.
-    stacked = torch.stack([prob.detach() for prob in teacher_probs], dim=0)
+    stacked = torch.stack([prob.detach().float() for prob in teacher_probs], dim=0)
     return stacked.mean(dim=0)  # [B, 1, H, W]
 
 
@@ -85,7 +84,7 @@ def compute_teacher_weights(
 
     """
     p_bar = compute_teacher_consensus(teacher_probs)  # [B, 1, H, W]
-    stacked = torch.stack([prob.detach() for prob in teacher_probs], dim=0)  # [M, B, 1, H, W]
+    stacked = torch.stack([prob.detach().float() for prob in teacher_probs], dim=0)  # [M, B, 1, H, W]
 
     # Per-teacher entropy: H(p_m) — [M, B, 1, H, W]
     H_m = binary_entropy(stacked, eps=eps)
@@ -128,9 +127,15 @@ def aggregate_teacher_posterior(
         - weights: normalized teacher weights [M, B, 1, H, W].
 
     """
-    stacked = torch.stack([prob.detach() for prob in teacher_probs], dim=0)  # [M, B, 1, H, W]
+    stacked = torch.stack([prob.detach().float() for prob in teacher_probs], dim=0)  # [M, B, 1, H, W]
     if mode == "weighted":
         weights = compute_teacher_weights(teacher_probs, tau=tau, gamma=gamma)
+        p_T = (weights * stacked).sum(dim=0)
+    elif mode == "entropy":
+        # Entropy-only weighting. For M = 2 this is *identical* to "weighted":
+        # (p_1 - pbar)^2 = (p_2 - pbar)^2 = (p_1 - p_2)^2 / 4, so the agreement
+        # term is the same for both teachers and cancels in the softmax.
+        weights = compute_teacher_weights(teacher_probs, tau=tau, gamma=0.0)
         p_T = (weights * stacked).sum(dim=0)
     elif mode == "equal_average":
         weights = torch.full_like(stacked, 1.0 / len(teacher_probs))
@@ -141,60 +146,11 @@ def aggregate_teacher_posterior(
     return p_T.detach(), weights.detach()
 
 
-def stable_teacher_noise_seed(experiment_seed: int, image_id: str) -> int:
-    """Derive a process-independent generator seed from seed and image identity."""
-    if not image_id:
-        raise ValueError("Teacher corruption requires a nonempty stable image ID.")
-    digest = hashlib.sha256(f"{experiment_seed}\0{image_id}".encode("utf-8")).digest()
-    return int.from_bytes(digest[:8], "big") % (2**63)
+def agreement_term_is_informative(num_teachers: int) -> bool:
+    """The agreement penalty can change the weights only when M >= 3.
 
-
-def corrupt_teacher_logits(
-    logits: torch.Tensor,
-    image_ids: list[str],
-    experiment_seed: int,
-    std: float = 1.0,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Add per-image Gaussian noise to raw logits before any sigmoid."""
-    if logits.shape[0] != len(image_ids):
-        raise ValueError("One stable image ID is required per teacher-logit image.")
-    if std != 1.0:
-        raise ValueError("The journal robustness control requires logit-noise std=1.0.")
-    noises = []
-    for image_id in image_ids:
-        generator = torch.Generator(device="cpu")
-        generator.manual_seed(stable_teacher_noise_seed(experiment_seed, image_id))
-        noise = torch.randn(logits.shape[1:], generator=generator, dtype=torch.float32)
-        noises.append(noise.to(device=logits.device, dtype=logits.dtype))
-    stacked_noise = torch.stack(noises, dim=0)
-    return (logits.detach() + std * stacked_noise).detach(), stacked_noise
-
-
-def teacher_robustness_posterior(
-    teacher_logits: list[torch.Tensor],
-    image_ids: list[str],
-    experiment_seed: int,
-    mode: str,
-    tau: float,
-    gamma: float,
-    std: float = 1.0,
-) -> tuple[torch.Tensor, dict[str, torch.Tensor | list[torch.Tensor]]]:
-    """Aggregate the same three-teacher corrupted evidence under either rule."""
-    if len(teacher_logits) != 3:
-        raise ValueError("Robustness control requires exactly three teachers, SAM-Mamba third.")
-    before = [torch.sigmoid(logits.detach()) for logits in teacher_logits]
-    degraded_logits, noise = corrupt_teacher_logits(
-        teacher_logits[2], image_ids, experiment_seed, std=std,
-    )
-    after = [before[0], before[1], torch.sigmoid(degraded_logits)]
-    posterior, weights = aggregate_teacher_posterior(
-        after, tau=tau, gamma=gamma, mode=mode,
-    )
-    diagnostics: dict[str, torch.Tensor | list[torch.Tensor]] = {
-        "teacher_probs_before": before,
-        "teacher_probs_after": after,
-        "degraded_noise": noise,
-        "weights": weights,
-        "degraded_mean_weight": weights[2].mean(),
-    }
-    return posterior, diagnostics
+    For M = 2 every teacher has the same squared deviation from the mean, so the
+    penalty is a common additive constant in the log-weights and cancels.
+    For M = 1 the weight is trivially 1.
+    """
+    return int(num_teachers) >= 3

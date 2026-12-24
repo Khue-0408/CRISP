@@ -92,6 +92,9 @@ def source_split_provenance(config: Mapping[str, Any], train_dataset: Any = None
 
 
 def teacher_provenance(config: Mapping[str, Any]) -> list[dict[str, Any]]:
+    method = config.get("method")
+    if isinstance(method, Mapping) and method.get("use_teachers") is False:
+        return []  # teacher-free arm: no teacher was loaded, none is recorded
     entries = config.get("teachers") or config.get("teacher_pool", {}).get("teachers") or config.get("crisp", {}).get("teacher", {}).get("teachers") or []
     teachers = []
     for entry in entries:

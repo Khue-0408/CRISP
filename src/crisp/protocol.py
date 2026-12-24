@@ -15,6 +15,12 @@ from crisp.utils.paths import resolve_path
 CURRENT_PROTOCOL_PROFILE = "current_crisp"
 CURRENT_EVALUATION_SUITE = frozenset(CURRENT_EVALUATION_COUNTS)
 CURRENT_RETAINED_STUDENTS = frozenset({"unet", "unetpp", "pranet"})
+# Models that may be *trained* under the current protocol only as source-only
+# teachers (experiments T01, T02), never as students.
+CURRENT_SOURCE_TEACHERS = frozenset({"uacanet", "uacanet_l", "polyp_pvt"})
+# Hosts whose published recipe starts from ImageNet weights: training them from
+# random initialization would silently change the student.
+REQUIRES_BACKBONE_INIT = frozenset({"pranet", "uacanet", "uacanet_l", "polyp_pvt"})
 
 
 def _uses_current_protocol(config: Mapping[str, Any]) -> bool:
@@ -52,7 +58,17 @@ def validate_current_training_protocol(config: Mapping[str, Any]) -> None:
     model = config.get("model")
     if isinstance(model, Mapping) and model.get("name") is not None:
         model_name = str(model["name"]).lower()
-        if model_name not in CURRENT_RETAINED_STUDENTS:
+        teacher_training = config.get("teacher_training")
+        if model_name in CURRENT_SOURCE_TEACHERS:
+            if not isinstance(teacher_training, Mapping) or not teacher_training.get("native_loss"):
+                raise ValueError(
+                    f"{model_name!r} may be trained under the current protocol only as a "
+                    "source-only teacher (teacher_training.native_loss must be set)."
+                )
+            method = config.get("method") or {}
+            if method.get("use_crisp") or method.get("use_teachers") or method.get("use_projector"):
+                raise ValueError("Source-only teacher training cannot use CRISP, teachers or a projector.")
+        elif model_name not in CURRENT_RETAINED_STUDENTS:
             raise ValueError(
                 "Current CRISP protocol execution is limited to the retained U-Net, "
                 f"U-Net++, and PraNet students; received model.name={model_name!r}. "
@@ -85,6 +101,15 @@ def validate_current_training_protocol(config: Mapping[str, Any]) -> None:
 
     _require_manifest_file(source_split.get("train_manifest"), "source train manifest")
     _require_manifest_file(source_split.get("val_manifest"), "source validation manifest")
+
+    if isinstance(model, Mapping) and str(model.get("name", "")).lower() in REQUIRES_BACKBONE_INIT:
+        init = config.get("backbone_init") or {}
+        if not isinstance(init, Mapping) or not init.get("checkpoint"):
+            raise ValueError(
+                f"Current CRISP protocol requires backbone_init.checkpoint for {model.get('name')!r} "
+                "(ImageNet weights); random initialization is not the published host."
+            )
+        _require_manifest_file(init.get("checkpoint"), "backbone initialization checkpoint")
 
 
 def validate_current_evaluation_protocol(config: Mapping[str, Any]) -> None:

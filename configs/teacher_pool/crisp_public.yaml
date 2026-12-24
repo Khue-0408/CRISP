@@ -1,3 +1,5 @@
+# Public release checkpoints of the two teachers. Reference arm E10 only: their
+# data exposure cannot be verified, so no cross-dataset claim rests on them.
 teachers:
   - enabled: true
     name: uacanet_l
@@ -24,17 +26,6 @@ teachers:
       num_classes: 1
       channel: 32
     checkpoint: ${oc.env:CRISP_TEACHER_POLYP_PVT_CKPT,${oc.env:CRISP_POLYP_PVT_CKPT,1_baseline/Polyp-PVT/model_pth/PolypPVT.pth}}
-    checkpoint_loading:
-      strict: true
-      state_dict_keys: [model_state_dict, state_dict, model, net]
-      prefixes_to_strip: ["module.", "model."]
-
-  - enabled: true
-    name: sammamba
-    model: sammamba
-    model_config:
-      class_path: ${oc.env:CRISP_SAMMAMBA_CLASS,""}
-    checkpoint: ${oc.env:CRISP_SAMMAMBA_CKPT,""}
     checkpoint_loading:
       strict: true
       state_dict_keys: [model_state_dict, state_dict, model, net]

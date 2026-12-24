@@ -1,0 +1,22 @@
+# Paired contrasts reported in the manuscript (A minus B, paired by seed).
+# The primary amortization contrasts are E06-E04 (explicit regression added to
+# task-only scaling) and E05-E04 (explicit-only versus task-only).
+- [E06, E04]
+- [E05, E04]
+- [E06, E05]
+- [E04, E03]
+- [E03, E02]
+- [E03, E01]
+- [E06, E07]
+- [E07, E02]
+- [E06, E00]
+- [E06, E09]
+- [E06, E08]
+- [E06off, E06]
+- [E10, E06]
+- [E06, E11]
+- [E12, E13]
+- [E12, E06]
+- [N02, N01]
+- [E06, C03]
+- [E06, C04]

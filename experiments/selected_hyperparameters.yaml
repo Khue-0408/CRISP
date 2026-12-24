@@ -1,0 +1,4 @@
+# Values chosen on source validation by tools/v2/select_hyperparameters.py --apply.
+# Empty = the locked values won. make_configs.py injects these overrides into every
+# CRISP arm except the sweeps, which always vary around the locked configuration.
+overrides: {}

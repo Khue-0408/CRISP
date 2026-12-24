@@ -72,6 +72,38 @@ def _safe_dataset_slug(dataset_name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", dataset_name)
 
 
+def probability_to_float16_logit(probs):
+    """Compact storage of a probability map without losing the confident tail.
+
+    float16 probabilities round everything above 0.99976 to exactly 1, which
+    inflates the NLL of confident errors on the foreground side only. The logit
+    is symmetric and keeps p to better than 1e-3 relative error in both tails.
+    """
+    import numpy as np
+
+    p = np.clip(probs.astype(np.float64), 1e-7, 1.0 - 1e-7)
+    return (np.log(p) - np.log1p(-p)).astype(np.float16)
+
+
+def apply_evaluation_membership(config: dict, ds_name: str, ds_config: dict) -> dict:
+    """Attach the frozen test manifest and count profile of ``ds_name``.
+
+    Shared by evaluate.py and posthoc_calibrate.py so that post-hoc baselines are
+    scored on exactly the same images as every other arm.
+    """
+    eval_cfg = config.get("eval", {})
+    manifest_map = eval_cfg.get("membership_manifests", {}) or {}
+    data_cfg = dict(ds_config.get("source_data", {}))
+    data_cfg["evaluation_dataset_name"] = ds_name
+    if ds_name in manifest_map:
+        if data_cfg.get("evaluation_manifest") and data_cfg["evaluation_manifest"] != manifest_map[ds_name]:
+            raise ValueError(f"Conflicting evaluation manifests configured for {ds_name}.")
+        data_cfg["evaluation_manifest"] = manifest_map[ds_name]
+    if eval_cfg.get("membership_count_profile") is not None:
+        data_cfg["evaluation_count_profile"] = eval_cfg["membership_count_profile"]
+    return {**ds_config, "source_data": data_cfg}
+
+
 def _resolve_eval_dataset_entries(config: dict) -> list[tuple[str, dict]]:
     """
     Resolve the ordered evaluation dataset list for either paper mode or local mode.
@@ -179,6 +211,21 @@ def main(cfg: DictConfig) -> None:
         )
         write_provenance(sidecar_path, record)
         save_json(metric_path, metrics)
+        per_image = getattr(evaluator, "last_per_image", None)
+        if per_image:
+            import csv
+            with open(dataset_dir / f"{mode}.per_image.csv", "w", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=list(per_image[0]))
+                writer.writeheader()
+                writer.writerows(per_image)
+        if bool(config.get("eval", {}).get("save_probabilities", False)):
+            import numpy as np
+            np.savez_compressed(
+                dataset_dir / f"{mode}.probs.npz",
+                logits=probability_to_float16_logit(evaluator.last_probabilities.numpy()),
+                masks=evaluator.last_masks.numpy().astype("uint8"),
+                image_ids=np.array([r["image_id"] for r in per_image or []]),
+            )
 
     eval_cfg = config.get("eval", {})
     manifest_map = eval_cfg.get("membership_manifests", {})
@@ -192,15 +239,8 @@ def main(cfg: DictConfig) -> None:
         raise ValueError("Every configured evaluation manifest requires a nonempty path.")
 
     for ds_name, ds_config in entries:
-        data_cfg = dict(ds_config.get("source_data", {}))
-        data_cfg["evaluation_dataset_name"] = ds_name
-        if ds_name in manifest_map:
-            if data_cfg.get("evaluation_manifest") and data_cfg["evaluation_manifest"] != manifest_map[ds_name]:
-                raise ValueError(f"Conflicting evaluation manifests configured for {ds_name}.")
-            data_cfg["evaluation_manifest"] = manifest_map[ds_name]
-        if eval_cfg.get("membership_count_profile") is not None:
-            data_cfg["evaluation_count_profile"] = eval_cfg["membership_count_profile"]
-        ds_config = {**ds_config, "source_data": data_cfg}
+        ds_config = apply_evaluation_membership(config, ds_name, ds_config)
+        data_cfg = ds_config["source_data"]
         try:
             dataset = build_dataset(ds_config, split="test")
         except (FileNotFoundError, KeyError) as exc:

@@ -1,0 +1,128 @@
+# CRISP v2 experimental matrix. Machine-readable source of truth for
+# tools/v2/make_configs.py, experiments/slurm/submit_matrix.py and the manuscript
+# table keys (\res{<id>.<host>.<dataset>.<metric>}).
+#
+# Factors
+#   T (target):  hard (y, unweighted) | bhard (y, boundary-weighted) |
+#                geom (annotation-geometry posterior p_G) | teach (teacher p_T)
+#   S (scale):   none (alpha = 1) | task (projector trained by L_task only, beta=0) |
+#                amort (projector trained by L_amort only) | both (full CRISP)
+# No result is stored here.
+#
+# Teachers: every arm uses the strictly source-only pool (T01, T02), except E10
+# (public checkpoints, reference) and E12/E13 (T01, T02, T03).
+# Order: tier 0 (teachers, then the pilot) -> tier S (sweeps, source validation)
+#        -> tier 1 (factorial) -> tier 2 -> tier 3. submit_matrix.py derives the
+#        teacher dependencies from the configs and chains them with afterok.
+
+seeds_full: [2026, 2027, 2028, 2029, 2030]
+seeds_pilot: [2026, 2027, 2028]
+
+experiments:
+  # ---------------------------------------------------------------- tier 0
+  - {id: T01, tier: 0, hosts: [uacanet], base: teacher, seeds: [2026],
+     hypothesis: "Source-only UACANet-L teacher (1305 train / 145 val); half of the default pool."}
+  - {id: T02, tier: 0, hosts: [polyp_pvt], base: teacher, seeds: [2026],
+     hypothesis: "Source-only Polyp-PVT teacher; other half of the default pool."}
+  - {id: P-GATE, tier: 0, hosts: [pranet], seeds: pilot, members: [E00, E03, E04, E05, E06, E07],
+     hypothesis: "Go/No-Go: is the E06-E04 paired effect distinguishable from zero before spending the full budget?"}
+
+  # ------------------------------------------------- tier S (sweeps)
+  # `centre`: the locked value is the reference arm itself; it is not trained
+  # again, make_tables.py reuses the pilot seeds of the reference.
+  - {id: S-LAMBDA, tier: S, hosts: [pranet], base: crisp, seeds: pilot, centre: {value: 1p0, same_as: E06}, sweep: {crisp.projection.lambda: [0.5, 1.0, 2.0]}, select_on: source_val}
+  - {id: S-MU,     tier: S, hosts: [pranet], base: crisp, seeds: pilot, centre: {value: 0p25, same_as: E06}, sweep: {crisp.projection.mu: [0.1, 0.25, 0.5]}, select_on: source_val}
+  - {id: S-BETA,   tier: S, hosts: [pranet], base: crisp, seeds: pilot, centre: {value: 0p35, same_as: E06}, sweep: {crisp.projection.beta: [0.1, 0.35, 1.0]}, select_on: source_val}
+  - {id: S-SIGMA,  tier: S, hosts: [pranet], base: crisp, seeds: pilot, centre: {value: 6p0, same_as: E06}, sweep: {crisp.boundary.sigma_b: [4.0, 6.0, 8.0]}, select_on: source_val}
+  - {id: S-ALPHA,  tier: S, hosts: [pranet], base: crisp, seeds: pilot, centre: {value: 0p5_1p75, same_as: E06},
+     sweep: {"crisp.projection.alpha_min,crisp.projection.alpha_max": [[0.5, 1.5], [0.5, 1.75], [0.25, 2.0]]}, select_on: source_val}
+  - {id: S-ZETA,   tier: S, hosts: [pranet], base: crisp, seeds: pilot, centre: {value: 0p1, same_as: E06}, sweep: {crisp.projection.zeta: [0.05, 0.1, 0.25]}, select_on: source_val,
+     hypothesis: "Sensitivity of the near-zero-logit amortization mask."}
+  - {id: S-TAUG,   tier: S, hosts: [pranet], base: crisp, seeds: pilot, centre: {value: 2p0, same_as: E07}, sweep: {crisp.geometry_target.tau_g: [1.0, 2.0, 4.0]}, select_on: source_val,
+     overrides: {method.target_mode: geometry_posterior, method.use_teachers: false}}
+
+  # ---------------------------------------------------------------- tier 1
+  - {id: E00, tier: 1, hosts: [unet, pranet], base: baseline, T: hard, S: none,
+     hypothesis: "Reference student under the source-only protocol."}
+  - {id: E01, tier: 1, hosts: [unet, pranet], base: crisp, T: bhard, S: none,
+     overrides: {method.target_mode: boundary_hard, method.use_teachers: false, method.use_projector: false,
+                 method.use_amortization_loss: false, method.use_identity_regularization: false},
+     hypothesis: "Boundary weighting of the task loss alone (no soft target, no scaling)."}
+  - {id: E02, tier: 1, hosts: [unet, pranet], base: crisp, T: geom, S: none,
+     overrides: {method.target_mode: geometry_posterior, method.use_teachers: false, method.use_projector: false,
+                 method.use_amortization_loss: false, method.use_identity_regularization: false},
+     hypothesis: "Teacher-free boundary-local soft target."}
+  - {id: E03, tier: 1, hosts: [unet, pranet], base: crisp, T: teach, S: none,
+     overrides: {method.use_projector: false, method.use_amortization_loss: false, method.use_identity_regularization: false},
+     hypothesis: "Teacher-informed boundary posterior target without any scaling."}
+  - {id: E04, tier: 1, hosts: [unet, pranet], base: crisp, T: teach, S: task,
+     overrides: {crisp.projection.beta: 0.0, method.projector_grad_source: task},
+     hypothesis: "Constrained spatial scaling trained only implicitly through L_task (matched control)."}
+  - {id: E05, tier: 1, hosts: [unet, pranet], base: crisp, T: teach, S: amort,
+     overrides: {method.projector_grad_source: amort},
+     hypothesis: "Constrained scaling whose data fit comes only from explicit regression toward the detached optimiser (identity prior kept)."}
+  - {id: E06, tier: 1, hosts: [unet, pranet], base: crisp, T: teach, S: both,
+     hypothesis: "Full CRISP."}
+  - {id: E07, tier: 1, hosts: [unet, pranet], base: crisp, T: geom, S: both,
+     overrides: {method.target_mode: geometry_posterior, method.use_teachers: false},
+     hypothesis: "Teacher-free CRISP with a geometry posterior (matched teacher-free control)."}
+  - {id: E08, tier: 1, hosts: [unet, pranet], base: crisp, T: bhard, S: both,
+     overrides: {method.target_mode: boundary_hard, method.use_teachers: false},
+     hypothesis: "Hard-label projection: projection machinery with t* = y."}
+  - {id: E09, tier: 1, hosts: [unet, pranet], base: crisp, T: hard, S: both,
+     # lambda = 0 gives t* = y exactly, so no teacher is loaded.
+     overrides: {crisp.projection.lambda: 0.0, method.use_teachers: false, method.target_mode: boundary_hard},
+     hypothesis: "lambda = 0: removes teacher AND boundary weighting of the cross-entropy; the identity term and rho keep w_b. Not a matched control."}
+
+  # ---------------------------------------------------------------- tier 2
+  - {id: E10, tier: 2, hosts: [pranet], base: crisp, defaults: {teacher_pool: crisp_public},
+     hypothesis: "Reference: full CRISP with the public teacher checkpoints (data exposure not verifiable)."}
+  - {id: E11, tier: 2, hosts: [pranet], base: crisp, overrides: {crisp.teacher.aggregation: equal_average},
+     hypothesis: "Equal averaging of the two default teachers."}
+  - {id: T03, tier: 2, hosts: [pranet], base: baseline, seeds: [2031],
+     hypothesis: "Source-only PraNet teacher (E00 recipe, seed 2031 used by no student); third teacher of E12/E13."}
+  # E12/E13 run on the U-Net student so that T03 (PraNet) is not a teacher of its
+  # own architecture. Their M = 2 reference is E06 on U-Net.
+  - {id: E12, tier: 2, hosts: [unet], base: crisp, defaults: {teacher_pool: crisp_m3_source_only},
+     overrides: {crisp.teacher.aggregation: weighted},
+     hypothesis: "M = 3 entropy + agreement weighting (agreement informative only for M >= 3)."}
+  - {id: E13, tier: 2, hosts: [unet], base: crisp, defaults: {teacher_pool: crisp_m3_source_only},
+     overrides: {crisp.teacher.aggregation: entropy},
+     hypothesis: "M = 3 entropy-only weighting (isolates the agreement term)."}
+  - {id: R01, tier: 2, hosts: [pranet], base: crisp,
+     overrides: {crisp.teacher.corruption: {enabled: true, kind: omission, correlated: true, n_boxes: 2, side: 48}},
+     hypothesis: "Correlated localized omissions in all teachers."}
+  - {id: R02, tier: 2, hosts: [pranet], base: crisp,
+     overrides: {crisp.teacher.corruption: {enabled: true, kind: omission, correlated: false, n_boxes: 2, side: 48}},
+     hypothesis: "Independent localized omissions."}
+  - {id: R03, tier: 2, hosts: [pranet], base: crisp,
+     overrides: {crisp.teacher.corruption: {enabled: true, kind: displacement, correlated: true, radius: 5}},
+     hypothesis: "Correlated systematic boundary displacement."}
+  - {id: R04, tier: 2, hosts: [pranet], base: crisp,
+     overrides: {crisp.teacher.corruption: {enabled: true, kind: displacement, correlated: false, radius: 5}},
+     hypothesis: "Independent boundary displacement."}
+  - {id: N01, tier: 2, hosts: [pranet], base: baseline,
+     overrides: {crisp.annotation_noise: {enabled: true, max_radius: 3, n_flip_boxes: 1, flip_side: 24}},
+     hypothesis: "Baseline under joint annotation noise."}
+  - {id: N02, tier: 2, hosts: [pranet], base: crisp,
+     overrides: {crisp.annotation_noise: {enabled: true, max_radius: 3, n_flip_boxes: 1, flip_side: 24}},
+     hypothesis: "Full CRISP under the same joint annotation noise."}
+
+  # ---------------------------------------------------------------- tier 3
+  - {id: E00, tier: 3, hosts: [unetpp], base: baseline, alias_of: E00, hypothesis: "Third host reference."}
+  - {id: E04, tier: 3, hosts: [unetpp], base: crisp, alias_of: E04,
+     overrides: {crisp.projection.beta: 0.0, method.projector_grad_source: task},
+     hypothesis: "Third host, task-only scaling (Tables 5-6 report it for every host)."}
+  - {id: E06, tier: 3, hosts: [unetpp], base: crisp, alias_of: E06, hypothesis: "Third host, full CRISP."}
+  - {id: C01, tier: 3, hosts: [unet, pranet], base: mls, hypothesis: "Margin label smoothing (train-time calibration)."}
+  - {id: C02, tier: 3, hosts: [unet, pranet], base: bwlc, hypothesis: "Boundary-weighted logit consistency."}
+  - {id: C03, tier: 3, hosts: [unet, pranet], base: posthoc_global_ts, eval_only_on: E00,
+     hypothesis: "Global TS on frozen E00 logits, fitted on source-val only."}
+  - {id: C04, tier: 3, hosts: [unet, pranet], base: posthoc_projector, eval_only_on: E00,
+     hypothesis: "CRISP projector head trained post hoc on frozen E00 (F_b, z) by source-validation NLL; same capacity and family as CRISP."}
+  - {id: O01, tier: 3, hosts: [unet, unetpp, pranet], base: eval_projector_off, eval_only_on: E06,
+     hypothesis: "Same-checkpoint projector-on vs projector-off."}
+
+  # ---------------------------------------------------------------- tier 4
+  - {id: X01, tier: 4, status: protocol_only,
+     hypothesis: "Second segmentation task with different boundary statistics (e.g. ISIC-2018 -> PH2 skin lesions). Requires dataset licences, manifests and adapters; not implemented."}

@@ -30,10 +30,9 @@ Current protocol:
 Fraction-derived source splits and automatically discovered evaluation membership
 remain available only to configs that do not opt into `protocol_profile: current_crisp`.
 
-Exact historical membership manifests underlying the reported experiments are
-not included in this release. Current-protocol execution requires explicit
-user-supplied manifests; membership must not be inferred from seeds, fractions,
-or directory order.
+`tools/data/prepare_polyp_data.py` creates the layout and the manifests of the current
+protocol; see [`experiments/DATASETS_AND_CHECKPOINTS.md`](../experiments/DATASETS_AND_CHECKPOINTS.md)
+for the split rules (CVC-ClinicDB is split by video) and their limits.
 
 Check the data tree with:
 

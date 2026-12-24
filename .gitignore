@@ -76,3 +76,8 @@ zip.py
 /build/
 /dist/
 *.egg-info/
+
+# Weight links created by tools/assets/fetch_assets.py (never commit weights)
+/1_baseline/Polyp-PVT/pretrained_pth/
+*.pth
+experiments/slurm/cluster.env

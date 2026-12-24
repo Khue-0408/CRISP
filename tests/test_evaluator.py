@@ -268,7 +268,7 @@ def test_storage_alias_resolves_to_one_canonical_artifact_identity(
         ("null", None, True, "projector_state_dict is None"),
         ("missing_parameter", {}, True, "Missing key"),
         ("unexpected_parameter", {"alpha": torch.tensor(0.75), "extra": torch.tensor(1.0)}, True, "Unexpected key"),
-        ("wrong_shape", {"alpha": torch.ones(2)}, True, "size mismatch"),
+        ("wrong_shape", {"alpha": torch.ones(2, 2)}, True, "size mismatch"),
     ],
 )
 def test_projector_checkpoint_invalid_state_fails_before_result_export(

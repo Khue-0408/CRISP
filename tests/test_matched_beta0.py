@@ -31,7 +31,7 @@ def test_matched_beta0_config_has_only_beta_scientific_delta(host: str) -> None:
     normalized = matched.replace(matched_name, full_name).replace(BETA_OVERRIDE, "")
     assert normalized == full
     assert "  - /crisp: default\n" in full
-    assert "  - /teacher_pool: crisp_default\n" in full
+    assert "  - /teacher_pool: crisp_source_only\n" in full
     assert "  - _self_\n" in full
     assert "  use_amortization_loss: true\n" in matched
     assert "  use_projector: true\n" in matched

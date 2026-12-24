@@ -14,6 +14,7 @@ This enables faithful resume and auditability.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -40,7 +41,10 @@ def save_checkpoint(
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(state, path)
+    # Atomic: a job killed while writing must not leave a truncated checkpoint.
+    partial = path.with_name(path.name + ".partial")
+    torch.save(state, partial)
+    os.replace(partial, path)
     logger.info("Checkpoint saved to %s", path)
 
 

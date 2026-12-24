@@ -127,7 +127,10 @@ class FrozenTeacher(nn.Module):
                 mode="bilinear",
                 align_corners=False,
             )
-        return logits.detach()
+        # Teachers may run under autocast; everything built from their output
+        # (entropy weights, p_T, t*) must be float32, otherwise sigmoid saturates
+        # to exactly 1.0 in float16 and the entropy becomes 0*log(0) = NaN.
+        return logits.detach().float()
 
     @torch.no_grad()
     def forward(self, x: torch.Tensor) -> torch.Tensor:

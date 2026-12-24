@@ -185,7 +185,7 @@ def test_invalid_control_fails_before_training_side_effects() -> None:
     assert source.index(validation) < source.index("seed_everything(seed)")
     assert source.index(validation) < source.index("output_dir = ensure_dir")
     assert source.index(validation) < source.index("model = build_model(config)")
-    assert "None if margin_control is not None else _maybe_build_teacher_ensemble(config)" in source
+    assert "None if (margin_control is not None or not uses_teachers)" in source
 
 
 @pytest.mark.parametrize("host", ["unet", "pranet"])

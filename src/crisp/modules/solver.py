@@ -259,9 +259,11 @@ def solve_alpha_star(
         )
 
     # --- Step 1: Stabilize detached inputs and evaluate KKT endpoints. ---
-    z_tilde = stabilize_logits_for_solver(logits, zmax=zmax, zeta=zeta)
-    clipped_target = clipped_target.detach()
-    boundary_weight = boundary_weight.detach()
+    # The solver always runs in float32: bisection to 3e-4 and the endpoint
+    # sign tests are below float16 resolution near alpha_max.
+    z_tilde = stabilize_logits_for_solver(logits.float(), zmax=zmax, zeta=zeta)
+    clipped_target = clipped_target.detach().float()
+    boundary_weight = boundary_weight.detach().float()
     alpha_lo = torch.full_like(z_tilde, alpha_min)
     alpha_hi = torch.full_like(z_tilde, alpha_max)
     g_lo = projection_gradient(
@@ -364,6 +366,12 @@ def solve_alpha_star(
     diagnostics: Dict[str, torch.Tensor] = {
         "sat_lo": (alpha_star <= alpha_min + 1e-6).float().mean(),
         "sat_hi": (alpha_star >= alpha_max - 1e-6).float().mean(),
+        # The image mean is dominated by interior pixels (w_b ~ 0, alpha* ~ 1);
+        # the w_b-weighted fractions describe the boundary.
+        "sat_lo_wb": (boundary_weight * (alpha_star <= alpha_min + 1e-6)).sum()
+        / boundary_weight.sum().clamp_min(1e-12),
+        "sat_hi_wb": (boundary_weight * (alpha_star >= alpha_max - 1e-6)).sum()
+        / boundary_weight.sum().clamp_min(1e-12),
         "newton_invalid": newton_invalid_count.sum(),
         "newton_outside_bracket": newton_outside_count.sum(),
         "newton_no_residual_decrease": newton_no_decrease_count.sum(),

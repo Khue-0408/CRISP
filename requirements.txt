@@ -1,6 +1,7 @@
-torch
-torchvision
-torchaudio
+# PyTorch is pinned: these wheels (CUDA 12.6) still contain kernels for Pascal
+# GPUs (Tesla P100, sm_60); newer default wheels do not.
+torch==2.7.1
+torchvision==0.22.1
 numpy
 scipy
 scikit-image
@@ -23,3 +24,4 @@ pytest
 black
 ruff
 mypy
+easydict

@@ -11,6 +11,8 @@ This module handles:
 
 from __future__ import annotations
 
+import math
+
 import logging
 from typing import Any, Dict, List, Optional
 
@@ -147,6 +149,7 @@ class Evaluator:
             self.projector.eval()
 
         geometry_metrics: List[Dict[str, float]] = []
+        image_ids: List[str] = []
         all_probs: List[torch.Tensor] = []
         all_masks: List[torch.Tensor] = []
         all_wb: List[torch.Tensor] = []
@@ -168,7 +171,12 @@ class Evaluator:
             all_wb.append(wb_batch.detach())
 
             B = masks.shape[0]
+            meta_ids = batch.get("meta", {}).get("image_id") if isinstance(batch.get("meta"), dict) else None
             for i in range(B):
+                image_ids.append(
+                    str(meta_ids[i]) if isinstance(meta_ids, (list, tuple)) and len(meta_ids) == B
+                    else f"{dataset_name}#{len(image_ids)}"
+                )
                 pred_i = preds[i]    # [1, H, W]
                 mask_i = masks[i]    # [1, H, W]
 
@@ -177,17 +185,34 @@ class Evaluator:
                 iou = iou_score(pred_i, mask_i).item()
                 bf1 = boundary_f1_score(pred_i, mask_i).item()
                 hd = hd95_score(pred_i, mask_i).item()
+                # HD95 is undefined when exactly one mask is empty (e.g. a missed
+                # polyp). Averaging inf would make the dataset mean infinite, so
+                # the declared convention assigns the image diagonal and records
+                # the event; its rate is reported alongside HD95.
+                hd_undefined = not math.isfinite(hd)
+                if hd_undefined:
+                    h, w = mask_i.shape[-2:]
+                    hd = float(math.hypot(h, w))
 
                 geometry_metrics.append({
                     "dice": dice,
                     "iou": iou,
                     "boundary_f1": bf1,
                     "hd95": hd,
+                    "hd95_undefined": float(hd_undefined),
                 })
 
         if not all_probs:
             raise ValueError(f"Evaluation dataset '{dataset_name}' is empty.")
 
+        # Per-image records (needed for paired, image-level statistics) and the
+        # probability maps (needed for regime-resolved calibration diagnostics).
+        self.last_per_image = [
+            {"image_id": image_id, **record}
+            for image_id, record in zip(image_ids, geometry_metrics)
+        ]
+        self.last_probabilities = torch.cat(all_probs, dim=0).detach().cpu()
+        self.last_masks = torch.cat(all_masks, dim=0).detach().cpu()
         probs_all = torch.cat(all_probs, dim=0)
         masks_all = torch.cat(all_masks, dim=0)
         wb_all = torch.cat(all_wb, dim=0)

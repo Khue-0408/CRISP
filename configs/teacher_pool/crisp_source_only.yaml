@@ -1,0 +1,21 @@
+# Source-only teacher pool.
+# Both checkpoints MUST be produced by experiments T01/T02 (trained on the
+# 1305-image source-train split only, selected on the 145-image source-val split).
+# Default: the best.pt of T01/T02 under $CRISP_OUTPUT_ROOT (override with the
+# CRISP_SOURCE_TEACHER_* variables). There is deliberately no fallback to the
+# public checkpoints: a missing file makes the run fail.
+teachers:
+  - enabled: true
+    name: uacanet_l
+    model: uacanet_l
+    model_config: {name: uacanet, in_channels: 3, num_classes: 1, channels: 256, output_stride: 16, pretrained: false}
+    checkpoint: ${oc.env:CRISP_SOURCE_TEACHER_UACANET_L_CKPT,${oc.env:CRISP_OUTPUT_ROOT}/checkpoints/v2_T01_uacanet/seed_2026/best.pt}
+    provenance: source_only_retrained
+    checkpoint_loading: {strict: true, state_dict_keys: [model_state_dict, state_dict, model, net], prefixes_to_strip: ["module.", "model."]}
+  - enabled: true
+    name: polyp_pvt
+    model: polyp_pvt
+    model_config: {name: polyp_pvt, in_channels: 3, num_classes: 1, channel: 32}
+    checkpoint: ${oc.env:CRISP_SOURCE_TEACHER_POLYP_PVT_CKPT,${oc.env:CRISP_OUTPUT_ROOT}/checkpoints/v2_T02_polyp_pvt/seed_2026/best.pt}
+    provenance: source_only_retrained
+    checkpoint_loading: {strict: true, state_dict_keys: [model_state_dict, state_dict, model, net], prefixes_to_strip: ["module.", "model."]}

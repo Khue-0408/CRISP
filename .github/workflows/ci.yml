@@ -40,3 +40,6 @@ jobs:
           tests/test_metrics.py
           tests/test_projector_head.py
           tests/test_public_release.py
+          tests/test_v2_foundation.py
+          tests/test_v2_server_readiness.py
+          tests/test_v2_tools.py

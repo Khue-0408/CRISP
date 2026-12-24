@@ -29,8 +29,6 @@ CURRENT_CONFIGS = {
     "crisp_pranet_matched_beta0.yaml",
     "crisp_pranet_margin_label_smoothing.yaml",
     "crisp_pranet_boundary_weighted_logit_consistency.yaml",
-    "crisp_pranet_teacher_robustness_equal.yaml",
-    "crisp_pranet_teacher_robustness_weighted.yaml",
 }
 SOURCE_CONTRACT = """source_data:
   local_split: null

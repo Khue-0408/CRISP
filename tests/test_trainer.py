@@ -181,7 +181,7 @@ def test_trainer_requires_validation_when_configured(tmp_path: Path) -> None:
 
 
 def test_checkpoint_payload_includes_reproducibility_state(tmp_path: Path) -> None:
-    """Periodic checkpoints should preserve scheduler/scaler/config/seed metadata."""
+    """The final checkpoint keeps config, seed and selection metadata with the weights."""
     config = _base_crisp_config(tmp_path)
     config["method"] = {
         "use_crisp": False,
@@ -199,10 +199,9 @@ def test_checkpoint_payload_includes_reproducibility_state(tmp_path: Path) -> No
     train_loader = [batch]
     trainer.fit(train_loader, val_loader=None)
 
-    checkpoint = load_checkpoint(tmp_path / "epoch_1.pt")
+    checkpoint = load_checkpoint(tmp_path / "final.pt")
     assert checkpoint["seed"] == 7
-    assert checkpoint["scheduler_state_dict"] is not None
-    assert checkpoint["grad_scaler_state_dict"] is not None
+    assert "optimizer_state_dict" not in checkpoint      # only the rolling last.pt carries it
     assert checkpoint["config"]["training"]["scheduler"] == "cosine"
     assert "train_metrics" in checkpoint
     assert "best_boundary_f1" in checkpoint
@@ -344,7 +343,7 @@ def test_checkpoint_selection_materializes_selected_older_epoch_state(
     trainer.fit(train_loader=[], val_loader=[{}])
 
     best = load_checkpoint(tmp_path / "best.pt")
-    latest = load_checkpoint(tmp_path / "epoch_3.pt")
+    latest = load_checkpoint(tmp_path / "final.pt")
     assert best["epoch"] == best["best_epoch"] == 1
     assert best["best_boundary_f1"] == pytest.approx(0.801)
     assert best["best_bece"] == pytest.approx(0.10)

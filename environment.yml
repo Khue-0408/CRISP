@@ -1,29 +1,10 @@
+# Conda only provides Python; every package comes from requirements.txt so that the
+# conda and venv installations are identical (PyTorch 2.7.1, CUDA 12.6, P100-capable).
 name: crisp
 channels:
-  - pytorch
   - conda-forge
 dependencies:
   - python=3.10
   - pip
-  - pytorch
-  - torchvision
-  - torchaudio
-  - numpy
-  - scipy
-  - scikit-image
-  - pandas
-  - pyyaml
-  - jpeg
-  - libpng
   - pip:
-      - hydra-core
-      - omegaconf
-      - albumentations
-      - medpy
-      - tensorboard
-      - timm
-      - thop
-      - pytest
-      - black
-      - ruff
-      - mypy
+      - -r requirements.txt

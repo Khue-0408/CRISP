@@ -1,0 +1,89 @@
+# Every external artifact CRISP needs, where it comes from, where it goes and
+# how its bytes are checked. Consumed by tools/assets/fetch_assets.py.
+#
+# Paths are relative to $CRISP_ASSET_ROOT (datasets: $CRISP_DATA_ROOT/raw).
+# Digest policy, strongest first:
+#   sha256         full digest known in advance        -> must match
+#   sha256_prefix  torch-hub style prefix in file name -> must match
+#   (neither)      trust on first use: the digest is written to assets.lock.json
+#                  on first download and every later run (and every training
+#                  run, through provenance) must reproduce it. Commit the lock.
+# verified: whether this entry was downloaded and checked by the maintainers.
+# Unverified entries come from the original authors' READMEs (links can move).
+
+version: 1
+
+assets:
+  # ------------------------------------------------------------- backbones
+  res2net50_v1b_26w_4s:
+    group: backbones
+    dest: backbones/res2net50_v1b_26w_4s-3cf99910.pth
+    sha256_prefix: 3cf99910
+    used_by: "PraNet student (all PraNet arms, backbone_init); UACANet-L teacher training (T01)"
+    sources:
+      - {kind: url, url: "https://shanghuagao.oss-cn-beijing.aliyuncs.com/res2net/res2net50_v1b_26w_4s-3cf99910.pth"}
+      - {kind: gdrive, id: "1FjXh_YG1hLGPPM6j-c8UxHcIWtzGGau5", note: "PraNet README mirror"}
+    verified: false
+
+  pvt_v2_b2:
+    group: backbones
+    dest: backbones/pvt_v2_b2.pth
+    sha256: 80711cd1b37ffba12bec6c7a2a7c54efe2315ed635e6d2055fd51c3e909ede4d
+    size: 101501299
+    # Polyp-PVT's constructor loads './pretrained_pth/pvt_v2_b2.pth' relative to
+    # its own directory, for inference with a public checkpoint as well as for T02.
+    links: ["1_baseline/Polyp-PVT/pretrained_pth/pvt_v2_b2.pth"]
+    used_by: "Polyp-PVT: T02 training and every run that builds the teacher"
+    sources:
+      - {kind: url, url: "https://github.com/whai362/PVT/releases/download/v2/pvt_v2_b2.pth"}
+    verified: true   # 332/332 backbone keys load, shapes match (2026-12-24)
+
+  # ------------------------------------------------ public teacher checkpoints
+  uacanet_l_public:
+    group: teachers
+    dest: teachers/public/UACANet-L/latest.pth
+    used_by: "E10 only (public-teacher reference)"
+    sources:
+      - kind: url_archive
+        url: "https://postechackr-my.sharepoint.com/:u:/g/personal/taehoon1018_postech_ac_kr/EawsLUvLsG5LoOeJxYdF5g0BMcv-n6Wn40ETeDDtNyeDmg?e=WMjIqx&download=1"
+        member_glob: "**/UACANet-L/latest.pth"
+        note: "UACANet README: 'best result checkpoint and pre-computed maps' (archive)"
+    verified: false
+
+  polyp_pvt_public:
+    group: teachers
+    dest: teachers/public/PolypPVT/PolypPVT.pth
+    used_by: "E10 only (public-teacher reference)"
+    sources:
+      - {kind: gdrive_folder, id: "1xC5Opwu5Afz4xiK5O9v4NnQOZY0A9-2j", member_glob: "**/*PolypPVT*.pth"}
+    verified: false
+
+  # --------------------------------------------- optional evaluator reference
+  pranet_public:
+    group: reference
+    dest: reference/PraNet-19.pth
+    used_by: "optional: evaluator sanity check against the PraNet paper (not a teacher, not a result)"
+    sources:
+      - {kind: gdrive, id: "1lJv8XVStsp3oNKZHaSr42tawdMOq6FLP"}
+    verified: false
+
+  # --------------------------------------------------------------- datasets
+  pranet_train:
+    group: datasets
+    dest: raw/TrainDataset.zip
+    extract_to: raw/
+    root: data       # relative to $CRISP_DATA_ROOT, not $CRISP_ASSET_ROOT
+    used_by: "source pool: Kvasir-SEG 900 + CVC-ClinicDB 550"
+    sources:
+      - {kind: gdrive, id: "1YiGHLw4iTvKdvbT6MgwO9zcCv8zJ_Bnb", note: "PraNet README, 399.5 MB"}
+    verified: false
+
+  pranet_test:
+    group: datasets
+    dest: raw/TestDataset.zip
+    extract_to: raw/
+    root: data
+    used_by: "held-out tests: Kvasir 100, CVC-ClinicDB 62, CVC-300 60, CVC-ColonDB 380, ETIS 196"
+    sources:
+      - {kind: gdrive, id: "1Y2z7FD5p5y31vkZwQQomXFRB0HutHyao", note: "PraNet README, 327.2 MB"}
+    verified: false

@@ -9,19 +9,21 @@ projection in binary polyp segmentation. It combines boundary-local teacher
 supervision with a bounded, per-pixel inverse-temperature projection, then
 amortizes that projection with a lightweight head for single-pass deployment.
 
+> **Status (v2).** This revision replaces the v1 code and protocol. The full
+> experiment matrix is being rerun; **no v2 result is reported yet**. The v1 tables and
+> qualitative figures were removed because their raw artifacts cannot be linked to
+> exact runs. The v1 code remains available in the git history.
+
 ## Overview
 
-The repository provides current CRISP implementations for U-Net, U-Net++, and
-PraNet students; strict source and evaluation membership controls; segmentation
-and calibration metrics; checkpoint selection; and byte-linked run, checkpoint,
-evaluation, and export provenance.
+The repository provides CRISP for U-Net, U-Net++ and PraNet students; source-only
+teacher training; strict source and evaluation membership; segmentation and
+calibration metrics; checkpoint selection on source validation; exact resume of
+interrupted runs; and byte-linked provenance from configuration to table cell.
 
-The codebase implements the method and its protocol gates. Exact historical
-membership manifests underlying the reported experiments are not included in
-this release. Current-protocol execution therefore requires explicit
-user-supplied manifests that are validated against the locked membership
-contract. Datasets, pretrained artifacts, trained checkpoints, and complete raw
-per-seed metric artifacts are not committed to this repository.
+Datasets, pretrained weights, trained checkpoints and raw metrics are not committed.
+
+**To reproduce the experiments, follow the runbook: [experiments/README.md](experiments/README.md).**
 
 ## Method
 
@@ -53,39 +55,35 @@ deployment. See [the method notes](docs/method.md) for the implementation map.
 
 ![CRISP training and deployment overview](docs/ch3_arc.png)
 
-*CRISP overview figure from the manuscript. The teacher icons denote a generic
-M-teacher pool; the default experiments use M=2 with UACANet-L and Polyp-PVT.
+*CRISP overview. The teacher icons denote a generic M-teacher pool; the default is M=2,
+UACANet-L and Polyp-PVT, both retrained on the source-training split only.
 Teachers, boundary weighting, and the local solver are training-only, while
 deployment retains the student and amortized projector.*
 
-## Repository status
+## What changed from v1
 
-| Surface | Status |
-|---|---|
-| CRISP training and deployment for U-Net, U-Net++, and PraNet | Implemented and test-gated |
-| Matched `beta=0`, Margin Label Smoothing, and BWCR controls | Implemented for their declared hosts |
-| Global Temperature Scaling | Mechanism implemented; real fitted artifacts are not bundled |
-| Local Temperature Scaling | Not part of the current reproducible control set; the historical target-dependent implementation is quarantined |
-| Source and evaluation protocol guards | Implemented; current runs require explicit manifests |
-| Historical exact-run replay | Not bundled; manuscript-reported tables are separate from the executable provenance machinery |
+* Teachers are retrained from ImageNet weights on the 1305 source-training images
+  (T01, T02). The public checkpoints, trained on data that include our validation
+  images, are used in one reference arm only (E10).
+* CVC-ClinicDB is split by video sequence between training and validation.
+* The cross-entropy is computed in logit space and the local solver in float32, which
+  fixes vanishing gradients under mixed precision; PraNet starts from ImageNet weights.
+* New arms separate the effect of the target, of the scaling and of the explicit
+  projection; new controls cover post-hoc projection, teacher corruption and
+  annotation noise. Hypotheses and refutation clauses are fixed before the runs
+  ([experiments/HYPOTHESES.md](experiments/HYPOTHESES.md)).
+
+The full list of defects found and fixed is in [docs/CODE_AUDIT_v2.md](docs/CODE_AUDIT_v2.md).
 
 ## Installation
 
-Python 3.10 is the pinned reference environment in `environment.yml`;
-`pyproject.toml` declares Python `>=3.10`.
-
 ```bash
-conda env create -f environment.yml
-conda activate crisp
-pip install -e .
+python3 -m venv ~/venvs/crisp && source ~/venvs/crisp/bin/activate    # Python 3.10-3.13
+pip install -r requirements.txt && pip install -e .
 ```
 
-Alternatively, in an existing compatible environment:
-
-```bash
-pip install -r requirements.txt
-pip install -e .
-```
+`requirements.txt` pins PyTorch 2.7.1, whose default wheels still contain kernels for
+Pascal GPUs (P100). `environment.yml` gives the same through conda.
 
 ## Data and membership manifests
 
@@ -105,177 +103,54 @@ Obtain each dataset from its originating project and follow its access terms:
 The CVC pages may require registration or acceptance of the dataset terms. This
 repository does not redistribute dataset files.
 
-The legacy local/debug layout is:
+Splits are explicit manifests, never derived at run time from a seed or a directory
+order. `tools/data/prepare_polyp_data.py` creates them once from the PraNet partition,
+checks counts (810 + 495 training, 90 + 55 validation, 100/62/60/380/196 test images),
+disjointness, duplicates and video separation, and records their digests. Details:
+[experiments/DATASETS_AND_CHECKPOINTS.md](experiments/DATASETS_AND_CHECKPOINTS.md).
 
-```text
-data/
-|-- TrainDataset/
-|   |-- image/ or images/
-|   `-- mask/  or masks/
-`-- TestDataset/
-    |-- Kvasir/
-    |-- CVC-ClinicDB/
-    |-- CVC-300/
-    |-- CVC-ColonDB/
-    `-- ETIS-LaribPolypDB/
-```
+## Pretrained weights
 
-Current-protocol runs do not derive membership from a random seed, directory
-order, or validation fraction. They require:
+`tools/assets/registry.yaml` lists every external file with its source and digest
+policy, and `tools/assets/fetch_assets.py` downloads and verifies them:
+Res2Net-50 v1b and PVTv2-b2 ImageNet weights (all arms), and the public
+[UACANet-L](https://github.com/plemeri/UACANet) and
+[Polyp-PVT](https://github.com/DengPingFan/Polyp-PVT) checkpoints (E10 only).
+Upstream links may change; consult those projects for terms.
 
-- an explicit source-root mapping for Kvasir-SEG and CVC-ClinicDB;
-- one explicit source-training manifest;
-- one explicit source-validation manifest; and
-- one explicit evaluation manifest for each of the five canonical datasets.
+## Training and evaluation
 
-Each manifest contains one dataset-qualified image/mask stem per line, for
-example `Kvasir-SEG/<image_id>`. The current source count profile validates
-`810 + 495` training samples and `90 + 55` validation samples from Kvasir-SEG
-and CVC-ClinicDB, respectively. Evaluation manifests are validated against
-counts of 100, 62, 60, 380, and 196 in the canonical dataset order above.
-Membership is validated for duplicates, unknown IDs, image-mask completeness,
-disjointness, complement coverage, dataset identity, and normalized-content
-SHA-256.
-
-The retained current-protocol configs declare manifest mode while intentionally
-leaving the source manifest paths `null`; the evaluation map is supplied at
-runtime:
-
-```yaml
-source_data:
-  source_split:
-    mode: manifest
-    count_profile: current_crisp
-    train_manifest: null
-    val_manifest: null
-
-eval:
-  membership_count_profile: current_crisp
-# Supply eval.membership_manifests at runtime.
-```
-
-Supply authorized manifest paths as runtime overrides. Configs declaring
-`protocol_profile: current_crisp` implement the current CRISP protocol.
-
-`bash scripts/verify_data.sh --root "$CRISP_DATA_ROOT" --non-strict` checks only
-the local/debug directory layout and image-mask pairing. It does **not** prove
-that current-protocol membership manifests exist or are valid.
-
-Additional setup details are in [docs/datasets.md](docs/datasets.md).
-
-## Required pretrained artifacts
-
-CRISP training requires strict-load checkpoints for the default frozen teacher
-pool:
-
-- UACANet-L;
-- Polyp-PVT; and
-- the upstream PVT-v2-B2 pretrain used while constructing Polyp-PVT.
-
-Set the teacher paths explicitly:
+On a Slurm cluster:
 
 ```bash
-export CRISP_TEACHER_UACANET_L_CKPT="$UACANET_L_CHECKPOINT"
-export CRISP_TEACHER_POLYP_PVT_CKPT="$POLYP_PVT_CHECKPOINT"
+cp experiments/slurm/cluster.env.example experiments/slurm/cluster.env   # fill in
+bash experiments/setup_server.sh
+python experiments/slurm/submit_matrix.py --tier 0 --submit
 ```
 
-The Polyp-PVT adapter also expects the PVT-v2-B2 file at
-`1_baseline/Polyp-PVT/pretrained_pth/pvt_v2_b2.pth`. Optional student
-initialization checkpoints can be supplied with:
-
-```text
-student_init.checkpoint=<student-checkpoint>
-student_init.strict=true
-```
-
-The required model artifacts originate from the upstream
-[UACANet](https://github.com/plemeri/UACANet),
-[Polyp-PVT](https://github.com/DengPingFan/Polyp-PVT), and
-[PVT/PVTv2](https://github.com/whai362/PVT) projects. Consult those projects for
-their current artifact instructions and terms. This repository does not assert
-that any particular upstream checkpoint remains downloadable, and it publishes
-no artifact SHA-256 value without the corresponding bytes.
-
-## Training
-
-Before any current-protocol training command, set `CRISP_DATA_ROOT`,
-`KVASIR_SOURCE_ROOT`, `CVC_CLINICDB_SOURCE_ROOT`, `SOURCE_TRAIN_MANIFEST`, and
-`SOURCE_VAL_MANIFEST` to real local paths. Each source root must identify that
-dataset's paired `image`/`images` and `mask`/`masks` directories. CRISP commands
-additionally require the teacher variables above and a writable output location.
+One run without Slurm (after the same setup, with the variables of `cluster.env` and
+`assets.env` exported):
 
 ```bash
-COMMON_SOURCE_OVERRIDES=(
-  "+source_data.source_split.datasets.Kvasir-SEG.root=$KVASIR_SOURCE_ROOT"
-  "+source_data.source_split.datasets.Kvasir-SEG.image_dir_candidates=[image,images]"
-  "+source_data.source_split.datasets.Kvasir-SEG.mask_dir_candidates=[mask,masks]"
-  "+source_data.source_split.datasets.CVC-ClinicDB.root=$CVC_CLINICDB_SOURCE_ROOT"
-  "+source_data.source_split.datasets.CVC-ClinicDB.image_dir_candidates=[image,images]"
-  "+source_data.source_split.datasets.CVC-ClinicDB.mask_dir_candidates=[mask,masks]"
-  "source_data.source_split.train_manifest=$SOURCE_TRAIN_MANIFEST"
-  "source_data.source_split.val_manifest=$SOURCE_VAL_MANIFEST"
-)
-
-# U-Net
-bash scripts/train_crisp_unet_baseline.sh "${COMMON_SOURCE_OVERRIDES[@]}"
-bash scripts/train_crisp_unet_crisp.sh "${COMMON_SOURCE_OVERRIDES[@]}"
-
-# U-Net++
-bash scripts/train_crisp_unetpp_baseline.sh "${COMMON_SOURCE_OVERRIDES[@]}"
-bash scripts/train_crisp_unetpp_crisp.sh "${COMMON_SOURCE_OVERRIDES[@]}"
-
-# PraNet
-bash scripts/train_crisp_pranet_baseline.sh "${COMMON_SOURCE_OVERRIDES[@]}"
-bash scripts/train_crisp_pranet_crisp.sh "${COMMON_SOURCE_OVERRIDES[@]}"
+python -m crisp.scripts.train --config-path ../../../configs \
+  --config-name experiment/v2/v2_E07_pranet seed=2026 \
+  output_dir=$CRISP_OUTPUT_ROOT/checkpoints/v2_E07_pranet/seed_2026 ++resume=auto
+python -m crisp.scripts.evaluate --config-path ../../../configs \
+  --config-name experiment/v2/v2_E07_pranet seed=2026 \
+  ++checkpoint=$CRISP_OUTPUT_ROOT/checkpoints/v2_E07_pranet/seed_2026/best.pt \
+  eval_output_dir=$CRISP_OUTPUT_ROOT/metrics/v2_E07_pranet/seed_2026
 ```
 
-The current experiment configs declare the five-seed protocol
-`{2026, 2027, 2028, 2029, 2030}`. Run all five seeds for one retained host and
-mode with, for example:
-
-```bash
-bash scripts/run_crisp_five_seeds.sh unet crisp "${COMMON_SOURCE_OVERRIDES[@]}"
-```
-
-The runner passes `seed=<value>` explicitly, forwards later Hydra overrides,
-and stops on the first failed run. It neither resumes nor aggregates runs. Runs
-fail before training if required manifests, teacher checkpoints, or other
-strict artifacts are absent or incompatible. Full training is intentionally
-not run as part of repository validation.
-
-## Evaluation
-
-Evaluation requires a real checkpoint, the data root, and all five exact
-evaluation manifests. Set these variables to real paths before running:
-
-```bash
-EVAL_MEMBERSHIP_OVERRIDES=(
-  "+eval.membership_manifests.Kvasir-SEG=$KVASIR_SEG_MANIFEST"
-  "+eval.membership_manifests.CVC-ClinicDB=$CVC_CLINICDB_MANIFEST"
-  "+eval.membership_manifests.CVC-300=$CVC_300_MANIFEST"
-  "+eval.membership_manifests.CVC-ColonDB=$CVC_COLONDB_MANIFEST"
-  "+eval.membership_manifests.ETIS=$ETIS_MANIFEST"
-)
-
-CRISP_EVAL_CONFIG=experiment/crisp_unet_crisp \
-  bash scripts/eval_crisp_unet.sh "$CHECKPOINT" "${EVAL_MEMBERSHIP_OVERRIDES[@]}"
-```
-
-Use `experiment/crisp_unet_baseline`, `experiment/crisp_unetpp_baseline`,
-`experiment/crisp_unetpp_crisp`, `experiment/crisp_pranet_baseline`, or
-`experiment/crisp_pranet_crisp` with the matching host script and checkpoint.
-CRISP evaluation records projector-on and projector-off metrics; baseline
-evaluation has no projector.
-
-Validation checkpoint selection is exact and order-independent: maximize B-F1;
-among epochs within 0.002 of the global maximum, choose lower bECE, then higher
-mDice, then the earliest epoch.
+`experiments/matrix.yaml` lists every arm; `configs/experiment/v2/` holds the generated
+configs. Checkpoints are selected on source validation from epoch 36 on: maximize B-F1;
+among epochs within 0.002 of the maximum choose lower bECE, then higher mDice, then the
+earliest epoch. Evaluation of a CRISP arm reports the projector on and off.
 
 ## Implemented controls
 
 - **Matched `beta=0`:** uses the same student, teachers, target, projector,
   solver, task objective, schedule, and diagnostics as full CRISP; only the
-  amortization coefficient is zero. Configs exist for U-Net, U-Net++, and PraNet.
+  amortization coefficient is zero. This is arm E04.
 - **Margin Label Smoothing:** adds the binary margin penalty with `m=10` and
   weight `0.1` to the host baseline objective. It is implemented for U-Net and
   PraNet and applies to PraNet's final logit while preserving native side
@@ -289,13 +164,10 @@ mDice, then the earliest epoch.
 - **Global Temperature Scaling:** fits a positive scalar on frozen source
   validation logits in `crisp.scripts.posthoc_calibrate`. The mechanism is
   available, but no real fitted result artifact is bundled.
-- **Local Temperature Scaling:** this is not part of the current reproducible
-  control set. A retained historical target-dependent implementation remains
-  quarantined and is exercised only by leakage and invariant tests.
-
-Control configs are under `configs/experiment/`. U-Net++ Margin Label Smoothing
-and BWCR configs are intentionally absent because those hosts were not declared
-for these controls.
+- **Post-hoc projector (C04):** CRISP's projector head, initialized at the identity and
+  fitted with hard labels on source validation on top of the frozen baseline. The number
+  of epochs comes from a 5-fold cross-validation that keeps videos together, followed by
+  a refit on all validation images.
 
 ## Metrics
 
@@ -320,40 +192,14 @@ bind the checkpoint byte SHA-256, evaluation config, mode, dataset identity, and
 exact evaluation-membership SHA-256. Export rows preserve those links and reject
 path-versus-provenance conflicts.
 
-This machinery records and validates real artifacts; it does not turn a config
-or a manuscript table into evidence that a run completed. The exporter emits one
-traceable row per evaluator artifact and does not invent seed aggregation or
-confidence intervals.
-
-## Manuscript-reported results
-
-The compact landing page intentionally omits the large result tables. They are
-available in [docs/experiments.md](docs/experiments.md) and are explicitly marked
-as manuscript-reported values. Complete linked raw run artifacts are not present
-in this repository, so those tables are not marked as independently verified by
-the repository evidence pipeline.
-
-## Qualitative examples
-
-![Representative unseen-domain qualitative comparison](docs/ch4_qual_unseen.png)
-
-*Representative unseen-domain qualitative comparison from the manuscript.
-Examples were selected after evaluation using baseline-difficulty, lesion-size,
-and contrast strata, independently of the CRISP improvement magnitude.*
-
-![Seen-domain qualitative comparison](docs/ch4_qual_seen.png)
-
-*Seen-domain qualitative comparison on Kvasir-SEG and CVC-ClinicDB from the
-manuscript, using the same predeclared selection rule as the unseen-domain panel.*
-
-These are static manuscript figures included for visual reference. The current
-repository does not yet contain the complete linked raw artifact-generation
-pipeline required to independently regenerate them.
+Tables are generated from collected artifacts only; a missing run leaves its cells empty.
 
 ## Repository structure
 
 ```text
-configs/              Hydra experiment, model, data, teacher, and metric configs
+configs/              Hydra configs; experiment/v2/ holds the current matrix
+experiments/          Runbook, matrix, hypotheses, split manifests, Slurm jobs
+tools/                Asset download, data preparation, monitoring, statistics, tables
 scripts/              Training, evaluation, verification, and export entry points
 src/crisp/            CRISP package source
 src/crisp/data/       Dataset membership and image-mask loading
@@ -362,7 +208,7 @@ src/crisp/metrics/    Segmentation and calibration metrics
 src/crisp/models/     Student, teacher, adapter, and projector modules
 src/crisp/modules/    Boundary, posterior, solver, calibration, and control losses
 tests/                Scientific invariant and integration tests
-docs/                 Method, dataset, and experiment documentation
+docs/                 Method, dataset notes and code audit
 1_baseline/           Retained upstream source required for model compatibility
 ```
 

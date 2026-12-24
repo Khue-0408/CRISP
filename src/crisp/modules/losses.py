@@ -133,9 +133,16 @@ def crisp_task_loss(
     eta_dice: float,
     apply_boundary_weight: bool = True,
     apply_identity_regularization: bool = True,
+    scaled_logits: torch.Tensor | None = None,
 ) -> Dict[str, torch.Tensor]:
     """
     Compute the CRISP projected task-fitting loss.
+
+    When ``scaled_logits`` (= α̂·z) is given, the cross-entropy is evaluated in
+    float32 in logit space, BCE(σ(s), t) = softplus(s) - t·s, which is exact,
+    has the Appendix-B gradient α̂(p̃ - t) at every pixel and cannot overflow
+    under mixed precision. The probability-clamp path is kept only for callers
+    that pass probabilities alone.
 
     Parameters
     ----------
@@ -181,12 +188,22 @@ def crisp_task_loss(
 
     # --- Weighted BCE ---
     # Element-wise BCE: -t log(p̃) - (1-t) log(1-p̃)
-    eps_bce = 1e-7
-    p_clamped = calibrated_probs.clamp(eps_bce, 1.0 - eps_bce)
-    bce_pixelwise = -(
-        clipped_target * p_clamped.log()
-        + (1.0 - clipped_target) * (1.0 - p_clamped).log()
-    )
+    clipped_target = clipped_target.float()
+    boundary_weight = boundary_weight.float()
+    alpha_hat = alpha_hat.float()
+    calibrated_probs = calibrated_probs.float()
+    if scaled_logits is not None:
+        if scaled_logits.shape != clipped_target.shape:
+            raise ValueError("scaled_logits and clipped_target must have matching shapes.")
+        s = scaled_logits.float()
+        bce_pixelwise = F.softplus(s) - clipped_target * s
+    else:
+        eps_bce = 1e-7
+        p_clamped = calibrated_probs.clamp(eps_bce, 1.0 - eps_bce)
+        bce_pixelwise = -(
+            clipped_target * p_clamped.log()
+            + (1.0 - clipped_target) * (1.0 - p_clamped).log()
+        )
     # Boundary weighting on BCE.
     bce_weight = (
         1.0 + lambda_value * boundary_weight
@@ -251,7 +268,7 @@ def crisp_amortization_loss(
 
     CRISP reference
     ---------------
-    Neurocomputing manuscript, Eqs. (17)-(18):
+    Manuscript, Eqs. (Lamort) and (rho):
       L_amort = mean_u [ ρ(u) (α̂(u) - sg[α*(u)])² ]
       ρ(u) = w_b(u) · 1{|z_clip(u)| ≥ ζ}
     """
@@ -318,3 +335,67 @@ def crisp_total_loss(
     combined.update(task_loss_dict)
     combined.update(amort_loss_dict)
     return combined
+
+
+def masking_diagnostics(
+    logits: torch.Tensor,
+    boundary_weight: torch.Tensor,
+    zeta: float,
+    zmax: float = 8.0,
+    support_fraction: float = 0.2,
+) -> Dict[str, torch.Tensor]:
+    """Quantify which boundary pixels the amortization mask rho excludes.
+
+    Pixels with |z_clip| < zeta receive no *explicit*
+    amortization supervision (they still receive task-loss gradients). This
+    reports, without changing training:
+
+    * ``excluded_weight_fraction``: sum w_b (1 - 1{|z|>=zeta}) / sum w_b;
+    * ``excluded_support_fraction``: fraction of the top-``support_fraction``
+      boundary-weight pixels (the bECE support, per image) that are excluded;
+    * ``excluded_pixel_fraction``: fraction of all pixels excluded.
+    """
+    z_clip = logits.detach().clamp(-zmax, zmax)
+    excluded = (z_clip.abs() < zeta).to(boundary_weight.dtype)
+    wb = boundary_weight.detach()
+    weight_frac = (wb * excluded).sum() / wb.sum().clamp_min(1e-12)
+    flat_w = wb.flatten(1)
+    k = max(1, int(round(support_fraction * flat_w.shape[1])))
+    top_idx = flat_w.topk(k, dim=1).indices
+    support_excl = excluded.flatten(1).gather(1, top_idx).mean()
+    return {
+        "mask/excluded_weight_fraction": weight_frac,
+        "mask/excluded_support_fraction": support_excl,
+        "mask/excluded_pixel_fraction": excluded.mean(),
+    }
+
+
+def amortization_gap_diagnostics(
+    alpha_hat: torch.Tensor,
+    alpha_star: torch.Tensor,
+    boundary_weight: torch.Tensor,
+    logits: torch.Tensor,
+    zeta: float,
+    zmax: float = 8.0,
+) -> Dict[str, torch.Tensor]:
+    """Distance between the deployed scale and the detached optimum (logging only).
+
+    ``gap/rho_weighted_abs`` is sum rho |alpha_hat - alpha*| / sum rho with the
+    identifiability mask rho = w_b 1{|z_clip| >= zeta} of Eq. (12): the part of
+    the amortization error the explicit loss acts on. ``gap/boundary_abs`` uses
+    w_b alone. Computed for every arm with a projector, including task-only
+    E04, so that Proposition 5.4 (the task loss already drives alpha_hat toward
+    alpha*) can be checked directly.
+    """
+    a_hat = alpha_hat.detach().float()
+    a_star = alpha_star.detach().float()
+    wb = boundary_weight.detach().float()
+    z_clip = logits.detach().float().clamp(-zmax, zmax)
+    rho = wb * (z_clip.abs() >= zeta).float()
+    diff = (a_hat - a_star).abs()
+    return {
+        "gap/rho_weighted_abs": (rho * diff).sum() / rho.sum().clamp_min(1e-12),
+        "gap/boundary_abs": (wb * diff).sum() / wb.sum().clamp_min(1e-12),
+        "gap/alpha_hat_boundary_mean": (wb * a_hat).sum() / wb.sum().clamp_min(1e-12),
+        "gap/alpha_star_boundary_mean": (wb * a_star).sum() / wb.sum().clamp_min(1e-12),
+    }
